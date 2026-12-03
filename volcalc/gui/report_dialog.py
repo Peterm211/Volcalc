@@ -1,0 +1,73 @@
+"""Create PDF Report dialog."""
+from __future__ import annotations
+
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+                               QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
+
+from ..report import ReportMeta
+
+SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"))
+
+
+class ReportDialog(QDialog):
+    def __init__(self, meta: ReportMeta, scope: str = "all", parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Create PDF Report")
+        self.setMinimumWidth(520)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.title = QLineEdit(meta.title)
+        self.site = QLineEdit(meta.site)
+        self.site.setPlaceholderText("e.g. Highway garage, north yard")
+        self.client = QLineEdit(meta.client)
+        self.date = QLineEdit(meta.survey_date)
+        self.date.setPlaceholderText("e.g. 2026-11-30")
+        self.by = QLineEdit(meta.prepared_by)
+        self.org = QLineEdit(meta.organization)
+        self.logo = QLineEdit(meta.logo_path)
+        self.logo.setPlaceholderText("optional PNG/JPG shown at the top right")
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._pick_logo)
+        logo_row = QHBoxLayout()
+        logo_row.addWidget(self.logo, 1)
+        logo_row.addWidget(browse)
+        self.notes = QPlainTextEdit(meta.notes)
+        self.notes.setPlaceholderText("Optional notes: equipment, ground checks, exclusions… (blank line = new paragraph)")
+        self.notes.setFixedHeight(90)
+        self.scope = QComboBox()
+        for key, label in SCOPES:
+            self.scope.addItem(label, key)
+        self.scope.setCurrentIndex(max(0, self.scope.findData(scope)))
+        self.pages = QCheckBox("A page per volume (map, results, settings)")
+        self.pages.setChecked(meta.include_volume_pages)
+        self.view3d = QCheckBox("3D view on each volume page")
+        self.view3d.setChecked(meta.include_3d)
+        self.pages.toggled.connect(self.view3d.setEnabled)
+        self.view3d.setEnabled(meta.include_volume_pages)
+        for label, w in (("Title", self.title), ("Site", self.site), ("Client", self.client),
+                         ("Survey date", self.date), ("Prepared by", self.by), ("Organization", self.org)):
+            form.addRow(label, w)
+        form.addRow("Logo", logo_row)
+        form.addRow("Notes", self.notes)
+        form.addRow("Volumes", self.scope)
+        form.addRow(self.pages)
+        form.addRow(self.view3d)
+        lay.addLayout(form)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText("Create PDF…")
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def _pick_logo(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Logo image", self.logo.text(), "Images (*.png *.jpg *.jpeg)")
+        if path:
+            self.logo.setText(path)
+
+    def values(self) -> tuple[ReportMeta, str]:
+        meta = ReportMeta(title=self.title.text().strip() or "Volume Report", site=self.site.text().strip(),
+                          client=self.client.text().strip(), survey_date=self.date.text().strip(),
+                          prepared_by=self.by.text().strip(), organization=self.org.text().strip(),
+                          notes=self.notes.toPlainText(), logo_path=self.logo.text().strip(),
+                          include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked())
+        return meta, self.scope.currentData()
