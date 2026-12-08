@@ -1,0 +1,336 @@
+"""Command line: batch volume computation for one or many perimeter polygons.
+
+Example
+    volcalc compute piles.laz --polygons piles.geojson --base triangulated --res 0.25 \
+        --out-csv volumes.csv --out-geojson volumes.geojson --out-dz cutfill
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from .base import BaseMethod
+from .io_vector import read_polygons, write_results_csv, write_results_geojson
+from .surface import GRID_STATISTICS, load_surface
+from .volume import VolumeSettings, compute_volume, write_dz_geotiff
+
+
+def _int_list(s):
+    return [int(v) for v in s.split(",") if v.strip()] if s else None
+
+
+def _add_vector_outputs(p):
+    p.add_argument("--out-dxf", help="DXF with 3D perimeters, labels and (with --contours) contours")
+    p.add_argument("--out-kml", help="KML perimeters for Google Earth")
+    p.add_argument("--out-shp", help="Shapefile of perimeters + volumes (contours to <name>_contours.shp)")
+    p.add_argument("--out-gpkg", help="GeoPackage with 'volumes' and 'contours' layers")
+    p.add_argument("--contours", type=float, metavar="INTERVAL",
+                   help="Contour interval for DXF/SHP/GPKG exports (vertical units)")
+
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="volcalc", description="LiDAR / DEM stockpile volume calculator")
+    sub = p.add_subparsers(dest="cmd")
+
+    g = sub.add_parser("gui", help="Open the desktop app")
+    g.add_argument("surface", nargs="?", help="Optional LAS/LAZ or DEM to open")
+
+    sub.add_parser("selftest", help="Build a synthetic site and check volumes against analytic truth")
+
+    rp = sub.add_parser("report", help="Recompute every volume in a VolCalc project (.vcproj), all sites")
+    rp.add_argument("project", help="Project file saved from the app")
+    rp.add_argument("--site", action="append", metavar="NAME",
+                    help="Only this site (repeat for several). Default: every site in the project")
+    rp.add_argument("--surface", help="Use this surface instead of the site's own (e.g. a new survey). "
+                    "With several sites, choose the site with --site")
+    rp.add_argument("--list-sites", action="store_true", help="List the project's sites and exit")
+    for opt in ("--out-json", "--out-csv", "--out-geojson"):
+        rp.add_argument(opt)
+    rp.add_argument("--out-dz", help="Folder for cut/fill GeoTIFFs (one per volume)")
+    rp.add_argument("-q", "--quiet", action="store_true", help="Hide progress output")
+    rp.add_argument("--units", default="yd3,m3", help="Units printed next to the native volume (yd3, m3, ft3, usft3)")
+    _add_vector_outputs(rp)
+    rp.add_argument("--out-pdf", help="PDF report, using the report details saved in the project")
+    rp.add_argument("--no-3d", action="store_true", help="Leave the 3D views out of the PDF report")
+    rp.add_argument("--no-cache", action="store_true", help="Ignore the project's saved processed surface "
+                    "(.vccache) and re-read the surface file")
+
+    c = sub.add_parser("compute", help="Compute volumes")
+    c.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
+    c.add_argument("--polygons", required=True, help="GeoJSON / Shapefile / GeoPackage / CSV (x,y[,z][,name])")
+    c.add_argument("--base", default="triangulated", choices=[m.value for m in BaseMethod])
+    c.add_argument("--custom-z", type=float, help="Elevation for --base custom")
+    c.add_argument("--perimeter", default="vertices", choices=["vertices", "densified"],
+                   help="Build the base from the polygon vertices only (default) or a densified perimeter")
+    c.add_argument("--densify", type=float, help="Perimeter sample spacing for --perimeter densified")
+    c.add_argument("--vertex-z", default="surface", choices=["surface", "polygon"],
+                   help="Vertex elevation from the terrain or from the polygon's own Z values")
+    c.add_argument("--vertex-radius", type=float, default=0.0, help="Median terrain Z within this radius")
+    c.add_argument("--sigma-z", type=float, help="Vertical accuracy (1σ) for uncertainty estimate")
+    c.add_argument("--z-unit", choices=["m", "ft", "usft"], help="Override vertical unit")
+    c.add_argument("--no-fill", action="store_true", help="Do not interpolate data voids inside polygons")
+    pc = c.add_argument_group("point cloud gridding")
+    pc.add_argument("--res", type=float, help="Grid cell size (default: from point density)")
+    pc.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
+    pc.add_argument("--exclude-classes", default="7,18", help="Comma list (default 7,18 = noise)")
+    pc.add_argument("--include-classes", help="Comma list; only these classes are used")
+    c.add_argument("--out-json")
+    c.add_argument("--out-csv")
+    c.add_argument("--out-geojson")
+    c.add_argument("--out-dz", help="Folder for cut/fill GeoTIFFs (one per polygon)")
+    c.add_argument("-q", "--quiet", action="store_true", help="Hide progress output")
+    _add_vector_outputs(c)
+    c.add_argument("--units", default="yd3,m3", help="Units printed next to the native volume: any of "
+                   "yd3, m3, ft3, usft3 (US survey ft³). CSV output always has all of them.")
+    return p
+
+
+def run_compute(a) -> list:
+    def prog(msg, frac):
+        if not a.quiet:
+            print(f"\r[{frac * 100:5.1f}%] {msg:<60}", end="", file=sys.stderr, flush=True)
+
+    surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
+                        exclude_classes=_int_list(a.exclude_classes) or (),
+                        include_classes=_int_list(a.include_classes), progress=prog)
+    if not a.quiet:
+        print(file=sys.stderr)
+    settings = VolumeSettings(base=a.base, custom_z=a.custom_z, perimeter_sampling=a.perimeter,
+                              densify_spacing=a.densify, vertex_z_source=a.vertex_z,
+                              vertex_z_radius=a.vertex_radius, fill_voids=not a.no_fill,
+                              sigma_z=a.sigma_z, z_unit=a.z_unit)
+    polys = read_polygons(a.polygons, target_crs=surf.crs)
+    jobs = [(name, poly, settings) for name, poly, _props in polys]
+    return _compute_and_write(a, surf, a.surface, jobs)
+
+
+def _safe(name: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name)) or "site"
+
+
+def _per_site_path(path: str, site: str) -> str:
+    stem, ext = os.path.splitext(path)
+    return f"{stem}_{_safe(site)}{ext}"
+
+
+def _compute(a, surf, jobs) -> list:
+    """jobs: [(name, polygon, VolumeSettings)] -> [(polygon, result, settings)], printing summaries."""
+    from .units import parse_volume_units
+
+    units = parse_volume_units(getattr(a, "units", "yd3,m3"))
+    out = []
+    for name, poly, settings in jobs:
+        r = compute_volume(surf, poly, settings, name=name)
+        out.append((poly, r, settings))
+        print(r.summary(units))
+    return out
+
+
+def _write_outputs(a, groups) -> None:
+    """groups: [(site name or None, surface, surface path, [(polygon, result, settings)])].
+    With several sites: the CSV gets a site column, the JSON a list of sites, cut/fill GeoTIFFs one folder
+    per site, and GeoJSON/DXF/KML/SHP/GPKG one file per site (GeoJSON: one file if all sites share a CRS)."""
+    from .units import parse_volume_units
+
+    units = parse_volume_units(getattr(a, "units", "yd3,m3"))
+    multi = len(groups) > 1
+    all_dicts = []
+    per_group = []
+    for site, surf, surface_path, results in groups:
+        dicts = []
+        for _, r, settings in results:
+            d = r.to_dict()
+            d["settings"] = {k: (v.value if hasattr(v, "value") else v) for k, v in vars(settings).items()}
+            if multi:
+                d = {"site": site, **d}
+            dicts.append(d)
+        all_dicts += dicts
+        per_group.append(dicts)
+        if a.out_dz:
+            folder = os.path.join(a.out_dz, _safe(site)) if multi else a.out_dz
+            os.makedirs(folder, exist_ok=True)
+            for _, r, _s in results:
+                write_dz_geotiff(r, os.path.join(folder, f"{_safe(r.name)}_cutfill.tif"), surf.crs)
+    if a.out_json:
+        if multi:
+            doc = {"sites": [{"site": site, "surface": path, "surface_info": surf.info, "results": dicts}
+                             for (site, surf, path, _), dicts in zip(groups, per_group)]}
+        else:
+            _, surf, path, _ = groups[0]
+            doc = {"surface": path, "surface_info": surf.info, "results": per_group[0]}
+        with open(a.out_json, "w") as f:
+            json.dump(doc, f, indent=2, default=float)
+    if a.out_csv:
+        write_results_csv(a.out_csv, all_dicts)
+    if a.out_geojson:
+        crss = [g[1].crs for g in groups]
+        same_crs = all(c == crss[0] for c in crss)
+        if not multi or same_crs:
+            items = [(p, d) for (_, _, _, res), dicts in zip(groups, per_group) for (p, _, _), d in zip(res, dicts)]
+            write_results_geojson(a.out_geojson, items, crss[0])
+        else:
+            for (site, surf, _, res), dicts in zip(groups, per_group):
+                write_results_geojson(_per_site_path(a.out_geojson, site), [(p, d) for (p, _, _), d in zip(res, dicts)],
+                                      surf.crs)
+    for fmt in ("dxf", "kml", "shp", "gpkg"):
+        out = getattr(a, f"out_{fmt}", None)
+        if not out:
+            continue
+        from .exports import export
+
+        for site, surf, _, results in groups:
+            target = _per_site_path(out, site) if multi else out
+            vec = [(r.name, p, r) for p, r, _ in results]
+            info = export(target, fmt, vec, surf, contour_interval=getattr(a, "contours", None), units=units)
+            if not a.quiet:
+                extra = f", {info['contours']} contour lines" if info.get("contours") else ""
+                print(f"Wrote {target} ({info['volumes']} volumes{extra})", file=sys.stderr)
+
+
+def _compute_and_write(a, surf, surface_path, jobs):
+    """Single surface: compute jobs [(name, polygon, VolumeSettings)], print summaries, write outputs."""
+    results = _compute(a, surf, jobs)
+    _write_outputs(a, [(None, surf, surface_path, results)])
+    return [(p, r) for p, r, _ in results]
+
+
+def _site_surface(a, project_path, st, override=None):
+    """Load one site's surface: its processed-surface cache if usable, else the file. -> (surface, path)."""
+    from .cache import load_surface_cache, usable_cache
+    from .surface import POINT_CLOUD_EXT
+
+    ref = st.surface_path or st.surface_stored_path
+    if not override and not getattr(a, "no_cache", False):
+        cp, reason = usable_cache(project_path, ref, st.surface_kwargs, st.cache_key)
+        if cp:
+            if not a.quiet:
+                print(f"Using processed surface cache {os.path.basename(cp)} ({reason})", file=sys.stderr)
+            return load_surface_cache(cp), ref
+        if not a.quiet and reason not in ("no cache",):
+            print(f"Not using the cache: {reason}", file=sys.stderr)
+    path = override or st.surface_path
+    if not path:
+        missing = st.surface_stored_path or "(none saved)"
+        hint = (f"Pass --site \"{st.name}\" --surface FILE to point at it, or leave the site out with --site."
+                if getattr(a, "_multi", False) else "Pass --surface to point at it.")
+        raise SystemExit(f"Surface not found{f' for site “{st.name}”' if getattr(a, '_multi', False) else ''}: "
+                         f"{missing}. {hint}")
+    is_pc = os.path.splitext(path)[1].lower() in POINT_CLOUD_EXT
+    kwargs = dict(st.surface_kwargs) if is_pc else {}
+
+    def prog(msg, frac):
+        if not a.quiet:
+            print(f"\r[{frac * 100:5.1f}%] {msg:<60}", end="", file=sys.stderr, flush=True)
+
+    surf = load_surface(path, progress=prog, **kwargs)
+    if not a.quiet:
+        print(file=sys.stderr)
+    return surf, path
+
+
+def run_report(a) -> list:
+    """Recompute every volume of every site (or the sites named with --site); returns [(polygon, result)]."""
+    from .project import load_project
+
+    proj = load_project(a.project)
+    if getattr(a, "list_sites", False):
+        for st in proj.sites:
+            print(f"{st.name}\t{len(st.volumes)} volumes\t{st.surface_path or st.surface_stored_path or '(no surface)'}")
+        return []
+    names = getattr(a, "site", None) or []
+    try:
+        sites = [proj.site(n) for n in names] if names else list(proj.sites)
+    except KeyError as e:
+        raise SystemExit(str(e.args[0]))
+    if a.surface and len(sites) > 1:
+        raise SystemExit("--surface replaces one site's surface: choose the site with --site NAME.")
+    a._multi = len(sites) > 1
+    groups = []
+    for st in sites:
+        if not st.volumes:
+            if not a.quiet:
+                print(f"Site “{st.name}” has no volumes; skipped.", file=sys.stderr)
+            continue
+        if a._multi:
+            print(f"== {st.name} ==")
+        surf, path = _site_surface(a, a.project, st, override=a.surface)
+        results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes])
+        groups.append((st, surf, path, results))
+    if not groups:
+        raise SystemExit("No volumes to compute.")
+    if len(groups) == 1:  # one site: outputs exactly as for a single-site project
+        st, surf, path, results = groups[0]
+        _write_outputs(a, [(None, surf, path, results)])
+    else:
+        _write_outputs(a, [(st.name, surf, path, results) for st, surf, path, results in groups])
+    _pdf(a, proj, groups)
+    return [(p, r) for _st, _s, _p, results in groups for p, r, _ in results]
+
+
+def _pdf(a, proj, groups):
+    if not getattr(a, "out_pdf", None):
+        return
+    from types import SimpleNamespace
+
+    from .report import ReportMeta, build_report
+    from .units import parse_volume_units
+
+    meta = ReportMeta.from_dict((proj.view or {}).get("report"))
+    if a.no_3d:
+        meta.include_3d = False
+    units = (proj.view or {}).get("volume_units") or parse_volume_units(a.units)
+    vols = [SimpleNamespace(name=v.name, polygon=v.polygon, settings=v.settings, result=r, display=v.display,
+                            site=st.name, surface=surf)
+            for st, surf, _path, results in groups for v, (_p, r, _s) in zip(st.volumes, results)]
+    info = build_report(a.out_pdf, None, vols, meta, units=units)
+    if not a.quiet:
+        print(f"Wrote {a.out_pdf} ({info['pages']} pages, {info['sites']} site{'s' if info['sites'] != 1 else ''}, "
+              f"{info['views_3d']} 3D views)", file=sys.stderr)
+
+
+def run_selftest() -> bool:
+    import tempfile
+
+    from . import synthetic
+    from .io_vector import read_polygons
+    from .surface import load_surface
+    from .volume import compute_volume
+
+    ok = True
+    with tempfile.TemporaryDirectory() as d:
+        synthetic.main(d)
+        for fname, kw, tol in (("synthetic_dem.tif", {}, 0.002), ("synthetic_piles.laz", {"resolution": 0.5}, 0.005)):
+            surf = load_surface(os.path.join(d, fname), **kw)
+            for name, poly, _ in read_polygons(os.path.join(d, "synthetic_polygons.geojson"), surf.crs):
+                r = compute_volume(surf, poly, name=name)
+                got = r.fill - r.cut if name == "pit" else r.net
+                truth = synthetic.TRUE["pit_fill" if name == "pit" else name]
+                err = (got - truth) / truth
+                passed = abs(err) <= tol
+                ok &= passed
+                print(f"{'PASS' if passed else 'FAIL'}  {fname:<22} {name:<11} {got:12,.1f}  truth {truth:12,.1f}  ({err:+.3%})")
+    print("SELFTEST", "PASSED" if ok else "FAILED")
+    return ok
+
+
+def main(argv=None):
+    p = build_parser()
+    a = p.parse_args(argv)
+    if a.cmd == "compute":
+        run_compute(a)
+    elif a.cmd == "report":
+        run_report(a)
+    elif a.cmd == "selftest":
+        sys.exit(0 if run_selftest() else 1)
+    elif a.cmd == "gui" or a.cmd is None:
+        from .gui.app import run_app
+
+        run_app(getattr(a, "surface", None))
+    else:
+        p.print_help()
+
+
+if __name__ == "__main__":
+    main()
