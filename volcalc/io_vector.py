@@ -146,11 +146,12 @@ def write_results_csv(path: str, results: list[dict]):
             "net_m3", "polygon_area", "cell_size", "void_pct", "perimeter_misfit_mean", "perimeter_misfit_rmse",
             "uncertainty_systematic", "volume_unit", "area_unit", "warnings",
             "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3"]
+    with_site = any("site" in r for r in results)  # multi-site export: site name in the first column
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(cols)
+        w.writerow((["site"] if with_site else []) + cols)
         for r in results:
-            w.writerow([r["name"], r["base_label"], r["cut"], r["fill"], r["net"],
+            w.writerow(([r.get("site", "")] if with_site else []) + [r["name"], r["base_label"], r["cut"], r["fill"], r["net"],
                         r["cut_conv"]["yd3"], r["fill_conv"]["yd3"], r["net_conv"]["yd3"],
                         r["cut_conv"]["m3"], r["fill_conv"]["m3"], r["net_conv"]["m3"],
                         r["polygon_area"], r["cell_size"], r["void_pct"], r["perimeter_misfit_mean"],

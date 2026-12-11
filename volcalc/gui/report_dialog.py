@@ -5,12 +5,15 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QHBoxLayout, QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout)
 
 from ..report import ReportMeta
+from .export_dialog import fill_scopes
 
-SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"))
+SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"), ("selected", "Selected volumes"),
+          ("all_sites", "All sites"))
 
 
 class ReportDialog(QDialog):
-    def __init__(self, meta: ReportMeta, scope: str = "all", parent=None):
+    def __init__(self, meta: ReportMeta, scope: str = "all", n_selected: int = 0, n_sites: int = 1,
+                 n_checkpoints: int = 0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Create PDF Report")
         self.setMinimumWidth(520)
@@ -31,20 +34,24 @@ class ReportDialog(QDialog):
         logo_row = QHBoxLayout()
         logo_row.addWidget(self.logo, 1)
         logo_row.addWidget(browse)
+        self._include_accuracy = meta.include_accuracy
         self.notes = QPlainTextEdit(meta.notes)
         self.notes.setPlaceholderText("Optional notes: equipment, ground checks, exclusions… (blank line = new paragraph)")
         self.notes.setFixedHeight(90)
         self.scope = QComboBox()
-        for key, label in SCOPES:
-            self.scope.addItem(label, key)
-        self.scope.setCurrentIndex(max(0, self.scope.findData(scope)))
+        fill_scopes(self.scope, scope, n_selected, SCOPES, n_sites)
         self.pages = QCheckBox("A page per volume (map, results, settings)")
         self.pages.setChecked(meta.include_volume_pages)
         self.view3d = QCheckBox("3D view on each volume page")
         self.view3d.setChecked(meta.include_3d)
         self.pages.toggled.connect(self.view3d.setEnabled)
         self.view3d.setEnabled(meta.include_volume_pages)
-        for label, w in (("Title", self.title), ("Site", self.site), ("Client", self.client),
+        self.accuracy = QCheckBox(f"Accuracy assessment ({n_checkpoints} surveyed points)" if n_checkpoints else
+                                  "Accuracy assessment (no surveyed points loaded)")
+        self.accuracy.setToolTip("Tools ▸ Accuracy Assessment: checkpoint residuals, RMSE and the ASPRS statement")
+        self.accuracy.setChecked(meta.include_accuracy and n_checkpoints > 0)
+        self.accuracy.setEnabled(n_checkpoints > 0)
+        for label, w in (("Title", self.title), ("Location", self.site), ("Client", self.client),
                          ("Survey date", self.date), ("Prepared by", self.by), ("Organization", self.org)):
             form.addRow(label, w)
         form.addRow("Logo", logo_row)
@@ -52,6 +59,7 @@ class ReportDialog(QDialog):
         form.addRow("Volumes", self.scope)
         form.addRow(self.pages)
         form.addRow(self.view3d)
+        form.addRow(self.accuracy)
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("Create PDF…")
@@ -69,5 +77,7 @@ class ReportDialog(QDialog):
                           client=self.client.text().strip(), survey_date=self.date.text().strip(),
                           prepared_by=self.by.text().strip(), organization=self.org.text().strip(),
                           notes=self.notes.toPlainText(), logo_path=self.logo.text().strip(),
-                          include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked())
+                          include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked(),
+                          include_accuracy=self.accuracy.isChecked() if self.accuracy.isEnabled()
+                          else self._include_accuracy)
         return meta, self.scope.currentData()

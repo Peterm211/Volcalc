@@ -1,9 +1,12 @@
-"""VolCalc project files (.vcproj): surface reference + load options, volumes, settings, view.
+"""VolCalc project files (.vcproj): one or more sites, each with a surface reference + load options,
+volumes and settings; plus project-wide view and report settings.
 
-A project is plain, human-readable JSON. It references the surface file instead of embedding
-it. The path is stored both relative to the project file (so a project folder can be moved or
+A project is plain, human-readable JSON. It references surface files instead of embedding them.
+Each path is stored both relative to the project file (so a project folder can be moved or
 shared) and absolute (fallback). Volumes are recomputed on open; the last computed numbers are
 stored too, as a record of what was reported and to detect that the surface data has changed.
+
+Format version 2 holds a list of sites. Version 1 files (a single surface) open as one site.
 """
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ from .volume import VolumeSettings
 
 PROJECT_EXT = ".vcproj"
 FORMAT = "volcalc-project"
-VERSION = 1
+VERSION = 2
 
 
 # ---------------------------------------------------------------------- (de)serialisation helpers
@@ -67,38 +70,93 @@ class ProjectVolume:
 
 
 @dataclass
-class Project:
+class Site:
+    """One surface (point cloud or DEM) and the volumes measured on it."""
+    name: str = "Site 1"
     surface_path: Optional[str] = None  # resolved absolute path (None if not found on load)
     surface_stored_path: Optional[str] = None  # absolute path as written in the file
     surface_kwargs: dict = field(default_factory=dict)
     crs_wkt: Optional[str] = None
     volumes: list = field(default_factory=list)
-    view: dict = field(default_factory=dict)
+    view: dict = field(default_factory=dict)  # map extent, selected volume
     notes: str = ""
-    saved_with: Optional[str] = None  # VolCalc version that wrote the file
+    cache_key: str = ""  # names this site's processed-surface cache ("" = <project>.vccache)
+    accuracy: dict = field(default_factory=dict)  # checkpoints, marks and settings (see volcalc.accuracy)
+
+
+_SITE_FIELDS = ("surface_path", "surface_stored_path", "surface_kwargs", "crs_wkt", "volumes")
+
+
+class Project:
+    """sites: list of Site. The single-surface attributes (surface_path, volumes, …) still work and refer
+    to the first site, so single-site code and older callers are unaffected."""
+
+    def __init__(self, sites: Optional[list] = None, view: Optional[dict] = None, notes: str = "",
+                 saved_with: Optional[str] = None, active_site: int = 0, **single_site):
+        unknown = set(single_site) - set(_SITE_FIELDS)
+        if unknown:
+            raise TypeError(f"Unknown Project arguments: {sorted(unknown)}")
+        if sites is None:
+            sites = [Site(**single_site)]
+        elif single_site:
+            raise TypeError("Give either sites=[...] or single-surface arguments, not both")
+        self.sites = list(sites)
+        self.view = dict(view or {})
+        self.notes = notes
+        self.saved_with = saved_with
+        self.active_site = active_site
+
+    def __getattr__(self, name):  # single-site compatibility (reads)
+        if name in _SITE_FIELDS:
+            sites = self.__dict__.get("sites") or [Site()]
+            return getattr(sites[0], name)
+        raise AttributeError(name)
+
+    def __setattr__(self, name, value):  # single-site compatibility (writes)
+        if name in _SITE_FIELDS:
+            if not self.sites:
+                self.sites.append(Site())
+            setattr(self.sites[0], name, value)
+        else:
+            super().__setattr__(name, value)
+
+    def site(self, name: str) -> Site:
+        for s in self.sites:
+            if s.name.casefold() == name.casefold():
+                return s
+        raise KeyError(f"No site named “{name}”. Sites: {', '.join(s.name for s in self.sites)}")
+
+
+def _surface_doc(site: Site, proj_dir: str) -> Optional[dict]:
+    if not site.surface_path:
+        return None
+    abs_p = os.path.abspath(site.surface_path)
+    try:
+        rel = os.path.relpath(abs_p, proj_dir)
+    except ValueError:  # different drive on Windows
+        rel = None
+    return {"path": abs_p, "relative_path": rel, "load_options": site.surface_kwargs, "crs_wkt": site.crs_wkt}
+
+
+def _volumes_doc(volumes) -> list:
+    return [{"name": v.name, "visible": v.visible, "polygon": polygon_to_coords(v.polygon),
+             "settings": settings_to_dict(v.settings), "display": v.display,
+             "last_result": v.last_result} for v in volumes]
 
 
 def save_project(path: str, project: Project) -> None:
     """Write atomically (temp file + rename), so a crash mid-save never corrupts the project."""
     proj_dir = os.path.dirname(os.path.abspath(path))
-    surf = None
-    if project.surface_path:
-        abs_p = os.path.abspath(project.surface_path)
-        try:
-            rel = os.path.relpath(abs_p, proj_dir)
-        except ValueError:  # different drive on Windows
-            rel = None
-        surf = {"path": abs_p, "relative_path": rel, "load_options": project.surface_kwargs,
-                "crs_wkt": project.crs_wkt}
     doc = {
         "format": FORMAT,
         "version": VERSION,
         "saved": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "volcalc_version": _version(),
-        "surface": surf,
-        "volumes": [{"name": v.name, "visible": v.visible, "polygon": polygon_to_coords(v.polygon),
-                     "settings": settings_to_dict(v.settings), "display": v.display,
-                     "last_result": v.last_result} for v in project.volumes],
+        "sites": [{"name": st.name, "cache_key": st.cache_key, "surface": _surface_doc(st, proj_dir),
+                   "volumes": _volumes_doc(st.volumes), "view": st.view, "notes": st.notes,
+                   **({"accuracy": st.accuracy} if st.accuracy else {})}
+                  for st in project.sites],
+        "active_site": int(project.active_site) if 0 <= project.active_site < len(project.sites) else 0,
         "view": project.view,
         "notes": project.notes,
     }
@@ -120,13 +178,45 @@ def load_project(path: str) -> Project:
         raise ValueError(f"{os.path.basename(path)} is not a VolCalc project file.")
     if int(doc.get("version", 1)) > VERSION:
         raise ValueError("This project was saved by a newer version of VolCalc.")
-    p = Project(view=doc.get("view") or {}, notes=doc.get("notes", ""), saved_with=doc.get("volcalc_version"))
-    surf = doc.get("surface")
+    proj_dir = os.path.dirname(os.path.abspath(path))
+    view = dict(doc.get("view") or {})
+    if "sites" in doc:
+        site_docs = doc.get("sites") or []
+    else:  # version 1: one surface, its volumes; the map extent and selection were in the project view
+        surf = doc.get("surface") or {}
+        stem = os.path.splitext(os.path.basename(surf.get("path") or ""))[0]
+        site_view = {k: view.pop(k) for k in ("map_xlim", "map_ylim", "selected") if k in view}
+        site_docs = [{"name": stem or "Site 1", "cache_key": "", "surface": doc.get("surface"),
+                      "volumes": doc.get("volumes") or [], "view": site_view}]
+    sites, used = [], set()
+    for k, sd in enumerate(site_docs):
+        st = _load_site(sd, proj_dir, k)
+        base, n = st.name, 2
+        while st.name.casefold() in used:  # names must be unique (hand-edited files)
+            st.name = f"{base} ({n})"
+            n += 1
+        used.add(st.name.casefold())
+        sites.append(st)
+    if not sites:
+        sites = [Site()]
+    keys = [s.cache_key for s in sites]
+    if len(set(keys)) != len(keys):  # duplicated cache keys would share a cache file
+        for k, st in enumerate(sites):
+            st.cache_key = "" if k == 0 else f"site{k + 1}"
+    active = doc.get("active_site", 0)
+    return Project(sites=sites, view=view, notes=doc.get("notes", ""), saved_with=doc.get("volcalc_version"),
+                   active_site=active if isinstance(active, int) and 0 <= active < len(sites) else 0)
+
+
+def _load_site(sd: dict, proj_dir: str, index: int) -> Site:
+    st = Site(name=str(sd.get("name") or f"Site {index + 1}").strip() or f"Site {index + 1}",
+              view=dict(sd.get("view") or {}), notes=sd.get("notes", ""), accuracy=dict(sd.get("accuracy") or {}),
+              cache_key=_safe_key(sd.get("cache_key", "" if index == 0 else f"site{index + 1}")))
+    surf = sd.get("surface")
     if surf:
-        p.surface_stored_path = surf.get("path")
-        p.surface_kwargs = surf.get("load_options") or {}
-        p.crs_wkt = surf.get("crs_wkt")
-        proj_dir = os.path.dirname(os.path.abspath(path))
+        st.surface_stored_path = surf.get("path")
+        st.surface_kwargs = surf.get("load_options") or {}
+        st.crs_wkt = surf.get("crs_wkt")
         candidates = []
         if surf.get("relative_path"):
             candidates.append(os.path.normpath(os.path.join(proj_dir, surf["relative_path"])))
@@ -134,9 +224,9 @@ def load_project(path: str) -> Project:
             candidates.append(surf["path"])
             # same file name next to the project (e.g. folder copied to another machine)
             candidates.append(os.path.join(proj_dir, os.path.basename(surf["path"])))
-        p.surface_path = next((c for c in candidates if os.path.exists(c)), None)
-    for i, v in enumerate(doc.get("volumes") or []):
-        p.volumes.append(ProjectVolume(
+        st.surface_path = next((c for c in candidates if os.path.exists(c)), None)
+    for i, v in enumerate(sd.get("volumes") or []):
+        st.volumes.append(ProjectVolume(
             name=str(v.get("name") or f"Volume {i + 1}"),
             polygon=polygon_from_coords(v["polygon"]),
             settings=settings_from_dict(v.get("settings")),
@@ -144,7 +234,20 @@ def load_project(path: str) -> Project:
             visible=bool(v.get("visible", True)),
             last_result=v.get("last_result"),
         ))
-    return p
+    return st
+
+
+def _safe_key(key) -> str:
+    """Cache keys become part of a file name: letters, digits, - and _ only."""
+    return "".join(c for c in str(key or "") if c.isalnum() or c in "-_")[:40]
+
+
+def new_cache_key(existing) -> str:
+    existing = set(existing)
+    n = 2
+    while f"site{n}" in existing:
+        n += 1
+    return f"site{n}"
 
 
 def _version() -> str:

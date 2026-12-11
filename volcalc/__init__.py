@@ -5,4 +5,4 @@ from .volume import VolumeResult, VolumeSettings, compute_volume
 
 __all__ = ["BaseMethod", "BASE_LABELS", "Surface", "load_dem", "load_point_cloud", "load_surface",
            "VolumeSettings", "VolumeResult", "compute_volume"]
-__version__ = "0.3.0"
+__version__ = "0.5.0"

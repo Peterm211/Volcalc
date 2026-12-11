@@ -33,6 +33,8 @@ class Surface:
     display_xyz: Optional[np.ndarray] = None  # subsampled points for 3D display
     display_rgb: Optional[np.ndarray] = None  # uint8 (N, 3)
     info: dict = field(default_factory=dict)
+    intensity: Optional[np.ndarray] = None  # point clouds: mean LiDAR intensity per cell (NaN = no points)
+    filled_mask: Optional[np.ndarray] = None  # True where the elevation was interpolated across a gap
 
     def __post_init__(self):
         t = self.transform
@@ -40,6 +42,10 @@ class Surface:
             raise ValueError("Rotated rasters are not supported; please resample to north-up.")
         if t.e > 0:  # south-up -> flip to north-up
             self.z = self.z[::-1].copy()
+            if self.intensity is not None:
+                self.intensity = self.intensity[::-1].copy()
+            if self.filled_mask is not None:
+                self.filled_mask = self.filled_mask[::-1].copy()
             rows = self.z.shape[0]
             self.transform = Affine(t.a, 0, t.c, 0, -t.e, t.f + t.e * rows)
 
@@ -425,6 +431,9 @@ def load_point_cloud(
         zmax = np.full(rows * cols, -np.inf)
         zmin = np.full(rows * cols, np.inf)
         keep_xyz = []
+        has_int = "intensity" in set(hdr.point_format.dimension_names)
+        isum = np.zeros(rows * cols) if has_int else None
+        icnt = np.zeros(rows * cols, dtype=np.int64) if has_int else None
         disp_xyz, disp_rgb = [], []
         class_counts: dict[int, int] = {}
         p_disp = min(1.0, max_display_points / max(n_total, 1))
@@ -446,6 +455,9 @@ def load_point_cloud(
             col = np.clip(((x - x0) / res).astype(np.int64), 0, cols - 1)
             row = np.clip(((ytop - y) / res).astype(np.int64), 0, rows - 1)
             idx = row * cols + col
+            if has_int:  # intensity image (used to find survey targets)
+                isum += np.bincount(idx, weights=np.asarray(chunk.intensity, float)[m], minlength=rows * cols)
+                icnt += np.bincount(idx, minlength=rows * cols)
             if need_all:
                 keep_xyz.append(np.column_stack([x, y, z]))
             else:
@@ -507,6 +519,7 @@ def load_point_cloud(
         n_used = int(cnt.sum())
 
     filled = 0
+    filled_mask = None
     if fill_gaps:
         if progress:
             progress("Finding gaps", 0.90)
@@ -516,9 +529,16 @@ def load_point_cloud(
         holes = ndimage.binary_fill_holes(closed) & ~has
         gap_prog = (lambda m, f: progress(m, 0.91 + 0.08 * f)) if progress else None
         z_grid, filled = fill_voids(z_grid, where=holes, progress=gap_prog)
+        filled_mask = holes & np.isfinite(z_grid)
+
+    intensity = None
+    if has_int and icnt.any():
+        with np.errstate(invalid="ignore", divide="ignore"):
+            intensity = np.where(icnt > 0, isum / np.maximum(icnt, 1), np.nan).reshape(rows, cols).astype(np.float32)
 
     transform = Affine(res, 0, x0, 0, -res, ytop)
-    surf = Surface(z_grid, transform, crs, source=path, kind="pointcloud")
+    surf = Surface(z_grid, transform, crs, source=path, kind="pointcloud", intensity=intensity,
+                   filled_mask=filled_mask)
     surf.display_xyz = np.vstack(disp_xyz) if disp_xyz else None
     surf.display_rgb = np.vstack(disp_rgb) if disp_rgb else None
     surf.info = {

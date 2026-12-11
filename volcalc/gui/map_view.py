@@ -51,6 +51,9 @@ class MapView(QWidget):
         self.surface = None
         self.items = []
         self.selected = -1
+        self.highlighted = set()
+        self.checkpoints = []  # [{x, y, name, dz, colour, control}] drawn on top (accuracy assessment)
+        self.show_checkpoints = True
         self.label_unit = "yd3"  # volume unit in map labels (None = native unit)
         self.drawing = False
         self.draft: list = []
@@ -124,6 +127,22 @@ class MapView(QWidget):
         self._item_artists = {}
         self.refresh()
 
+    def clear_surface(self, message: str = ""):
+        """No surface (e.g. a site whose surface hasn't been loaded): empty map, optional message."""
+        if self.drawing:
+            self.cancel_drawing()
+        self.surface = None
+        self.ax.cla()
+        self._style_axes()
+        self._make_helpers()
+        self._pyramid, self._img, self._img_tr = [], None, None
+        self._overlay_artists, self._item_artists = [], {}
+        self.ax.set_autoscale_on(True)
+        if message:
+            self.ax.text(0.5, 0.5, message, transform=self.ax.transAxes, ha="center", va="center", color="#9aa3ad",
+                         fontsize=10, wrap=True)
+        self.refresh()
+
     def _update_lod(self, _ax=None):
         """Show only the visible part of the hillshade, at roughly screen resolution.
 
@@ -162,9 +181,11 @@ class MapView(QWidget):
                               tr.f - (lr0 + nr) * step * dy, tr.f - lr0 * step * dy))
         self._img.set_visible(True)
 
-    def set_items(self, items, selected: int):
+    def set_items(self, items, selected: int, highlighted=()):
+        """selected: the volume being edited (vertex handles); highlighted: other selected volumes."""
         self.items = items
         self.selected = selected
+        self.highlighted = set(highlighted)
         self.refresh()
 
     def refresh(self):
@@ -184,10 +205,11 @@ class MapView(QWidget):
                 self._overlay_artists.append(self._cutfill_image(r, d))
             xy = np.asarray(it.polygon.exterior.coords)[:, :2]
             sel = i == self.selected
-            ln, = self.ax.plot(xy[:, 0], xy[:, 1], "-", color=d.line_color, lw=_lw(d.line_width) + (1.2 if sel else 0),
+            hl = sel or i in self.highlighted
+            ln, = self.ax.plot(xy[:, 0], xy[:, 1], "-", color=d.line_color, lw=_lw(d.line_width) + (1.2 if hl else 0),
                                zorder=10)
             mk, = self.ax.plot(xy[:-1, 0], xy[:-1, 1], "o", color=d.vertex_color, ms=_ms(d.vertex_radius),
-                               mec="white" if sel else d.vertex_color, mew=1.2 if sel else 0, zorder=11)
+                               mec="white" if hl else d.vertex_color, mew=1.2 if hl else 0, zorder=11)
             c = it.polygon.representative_point()
             if r is None:
                 label = it.name
@@ -205,7 +227,19 @@ class MapView(QWidget):
                                    mec=d.vertex_color, mew=1.3, zorder=11, alpha=0.9)
                 self._overlay_artists.append(mh)
                 self._item_artists[i] = (ln, mk, mh)
+        if self.show_checkpoints:
+            for cp in self.checkpoints:
+                mk, = self.ax.plot(cp["x"], cp["y"], "s" if cp.get("control") else "^", ms=8,
+                                   mfc=cp.get("colour", "#ffd400"), mec="black", mew=0.8, zorder=13)
+                tx = self.ax.annotate(cp["name"], (cp["x"], cp["y"]), xytext=(5, 5), textcoords="offset points",
+                                      fontsize=7, color="white", zorder=13,
+                                      bbox=dict(boxstyle="round,pad=0.15", fc="#000000aa", ec="none"))
+                self._overlay_artists += [mk, tx]
         self.canvas.draw_idle()
+
+    def set_checkpoints(self, cps: list):
+        self.checkpoints = list(cps)
+        self.refresh()
 
     def _cutfill_image(self, r, d):
         dz = r.dz

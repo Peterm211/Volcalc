@@ -26,8 +26,10 @@ CACHE_EXT = ".vccache"
 CACHE_VERSION = 1
 
 
-def cache_path_for(project_path: str) -> str:
-    return os.path.splitext(project_path)[0] + CACHE_EXT
+def cache_path_for(project_path: str, site_key: str = "") -> str:
+    """<project>.vccache for the first site (and single-site projects); <project>.<key>.vccache for others."""
+    stem = os.path.splitext(project_path)[0]
+    return f"{stem}.{site_key}{CACHE_EXT}" if site_key else stem + CACHE_EXT
 
 
 def _norm_kwargs(kwargs: dict) -> str:
@@ -69,6 +71,10 @@ def save_surface_cache(path: str, surface: Surface, fp: Optional[dict]) -> int:
         arrays["disp_origin"] = origin
         arrays["disp_xyz"] = (surface.display_xyz - origin).astype(np.float32)
         arrays["disp_rgb"] = np.asarray(surface.display_rgb, dtype=np.uint8)
+    if surface.intensity is not None:
+        arrays["intensity"] = np.asarray(surface.intensity, dtype=np.float32)
+    if surface.filled_mask is not None:
+        arrays["filled_mask"] = np.packbits(np.asarray(surface.filled_mask, bool), axis=None)
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".vccache-", suffix=".tmp", dir=d)
     try:
@@ -103,17 +109,23 @@ def load_surface_cache(path: str) -> Surface:
         if "disp_xyz" in npz:
             disp_xyz = npz["disp_xyz"].astype(np.float64) + npz["disp_origin"]
             disp_rgb = npz["disp_rgb"]
+        intensity = npz["intensity"].astype(np.float32) if "intensity" in npz else None  # caches from 0.5+
+        filled_mask = None
+        if "filled_mask" in npz:
+            filled_mask = np.unpackbits(npz["filled_mask"], count=z.size).reshape(z.shape).astype(bool)
     crs = CRS.from_wkt(meta["crs_wkt"]) if meta.get("crs_wkt") else None
     surf = Surface(z, Affine(a, b, c, d, e, f), crs, source=meta.get("source", ""), kind=meta.get("kind", "dem"),
-                   display_xyz=disp_xyz, display_rgb=disp_rgb, info=meta.get("info") or {})
+                   display_xyz=disp_xyz, display_rgb=disp_rgb, info=meta.get("info") or {},
+                   intensity=intensity, filled_mask=filled_mask)
     surf.info["from_cache"] = os.path.basename(path)
     return surf
 
 
-def usable_cache(project_path: str, surface_path: Optional[str], kwargs: dict) -> tuple[Optional[str], str]:
+def usable_cache(project_path: str, surface_path: Optional[str], kwargs: dict,
+                 site_key: str = "") -> tuple[Optional[str], str]:
     """(cache path or None, reason). A cache is usable if it matches the surface file and options, or if
     the surface file is missing (then the cache is all there is)."""
-    cp = cache_path_for(project_path)
+    cp = cache_path_for(project_path, site_key)
     meta = read_cache_meta(cp) if os.path.exists(cp) else None
     if meta is None:
         return None, "no cache"

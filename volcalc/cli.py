@@ -39,9 +39,13 @@ def build_parser():
 
     sub.add_parser("selftest", help="Build a synthetic site and check volumes against analytic truth")
 
-    rp = sub.add_parser("report", help="Recompute every volume in a VolCalc project (.vcproj)")
+    rp = sub.add_parser("report", help="Recompute every volume in a VolCalc project (.vcproj), all sites")
     rp.add_argument("project", help="Project file saved from the app")
-    rp.add_argument("--surface", help="Use this surface instead of the project's (e.g. a new survey of the site)")
+    rp.add_argument("--site", action="append", metavar="NAME",
+                    help="Only this site (repeat for several). Default: every site in the project")
+    rp.add_argument("--surface", help="Use this surface instead of the site's own (e.g. a new survey). "
+                    "With several sites, choose the site with --site")
+    rp.add_argument("--list-sites", action="store_true", help="List the project's sites and exit")
     for opt in ("--out-json", "--out-csv", "--out-geojson"):
         rp.add_argument(opt)
     rp.add_argument("--out-dz", help="Folder for cut/fill GeoTIFFs (one per volume)")
@@ -52,6 +56,40 @@ def build_parser():
     rp.add_argument("--no-3d", action="store_true", help="Leave the 3D views out of the PDF report")
     rp.add_argument("--no-cache", action="store_true", help="Ignore the project's saved processed surface "
                     "(.vccache) and re-read the surface file")
+
+    rp.add_argument("--no-accuracy", action="store_true", help="Leave the accuracy assessment out of the PDF")
+
+    ac = sub.add_parser("accuracy", help="Accuracy assessment against surveyed GCPs / checkpoints (ASPRS Edition 2)")
+    ac.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
+    ac.add_argument("points", help="Surveyed points: CSV/TXT with point, northing, easting, elevation, description")
+    ac.add_argument("--order", default="auto", choices=["auto", "pnezd", "penzd"],
+                    help="Column order without a header (default: auto — whichever order fits the surface)")
+    ac.add_argument("--points-crs", help="Coordinate system of the points if not the surface's (e.g. EPSG:6589)")
+    ac.add_argument("--z-units", choices=["m", "usft", "ft"], help="Elevation units of the points if not the "
+                    "surface's")
+    ac.add_argument("--control", help="Comma list of point names used as control in processing (not counted)")
+    ac.add_argument("--vegetated", help="Comma list of point names in vegetation (reported as VVA)")
+    ac.add_argument("--horizontal", choices=["none", "intensity", "ortho"], default="none",
+                    help="Find each target to measure horizontal accuracy: in the LiDAR intensity, or in "
+                    "--ortho. Default: vertical only. Check automatic finds before relying on them")
+    ac.add_argument("--ortho", help="Orthophoto (GeoTIFF) for --horizontal ortho")
+    ac.add_argument("--target", default="auto", choices=["auto", "bright", "checker"])
+    ac.add_argument("--target-size", type=float, help="Target width in the surface's units (default 0.6 m)")
+    ac.add_argument("--survey-rmse-h", type=float, default=0.0, help="Checkpoint survey accuracy (RMSE), added "
+                    "in quadrature")
+    ac.add_argument("--survey-rmse-v", type=float, default=0.0)
+    ac.add_argument("--target-h", type=float, default=0.0, help="Target RMSEH class (pass/fail, 25%% mean check)")
+    ac.add_argument("--target-v", type=float, default=0.0, help="Target RMSEV class")
+    ac.add_argument("--legacy-95", action="store_true", help="Also report NSSDA 95%% confidence values")
+    pa = ac.add_argument_group("point cloud gridding")
+    pa.add_argument("--res", type=float, help="Grid cell size (default: from point density)")
+    pa.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
+    pa.add_argument("--exclude-classes", default="7,18")
+    pa.add_argument("--include-classes", help="e.g. 2 to test the ground surface only")
+    ac.add_argument("--out-csv", help="Residuals per point, then the summary")
+    ac.add_argument("--out-json")
+    ac.add_argument("--out-pdf", help="PDF accuracy report")
+    ac.add_argument("-q", "--quiet", action="store_true")
 
     c = sub.add_parser("compute", help="Compute volumes")
     c.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
@@ -102,72 +140,119 @@ def run_compute(a) -> list:
     return _compute_and_write(a, surf, a.surface, jobs)
 
 
-def _compute_and_write(a, surf, surface_path, jobs):
-    """jobs: [(name, polygon, VolumeSettings)] -> computes, prints summaries, writes requested outputs."""
+def _safe(name: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name)) or "site"
+
+
+def _per_site_path(path: str, site: str) -> str:
+    stem, ext = os.path.splitext(path)
+    return f"{stem}_{_safe(site)}{ext}"
+
+
+def _compute(a, surf, jobs) -> list:
+    """jobs: [(name, polygon, VolumeSettings)] -> [(polygon, result, settings)], printing summaries."""
     from .units import parse_volume_units
 
     units = parse_volume_units(getattr(a, "units", "yd3,m3"))
-    results = []
-    if a.out_dz:
-        os.makedirs(a.out_dz, exist_ok=True)
+    out = []
     for name, poly, settings in jobs:
         r = compute_volume(surf, poly, settings, name=name)
-        results.append((poly, r, settings))
+        out.append((poly, r, settings))
         print(r.summary(units))
+    return out
+
+
+def _write_outputs(a, groups) -> None:
+    """groups: [(site name or None, surface, surface path, [(polygon, result, settings)])].
+    With several sites: the CSV gets a site column, the JSON a list of sites, cut/fill GeoTIFFs one folder
+    per site, and GeoJSON/DXF/KML/SHP/GPKG one file per site (GeoJSON: one file if all sites share a CRS)."""
+    from .units import parse_volume_units
+
+    units = parse_volume_units(getattr(a, "units", "yd3,m3"))
+    multi = len(groups) > 1
+    all_dicts = []
+    per_group = []
+    for site, surf, surface_path, results in groups:
+        dicts = []
+        for _, r, settings in results:
+            d = r.to_dict()
+            d["settings"] = {k: (v.value if hasattr(v, "value") else v) for k, v in vars(settings).items()}
+            if multi:
+                d = {"site": site, **d}
+            dicts.append(d)
+        all_dicts += dicts
+        per_group.append(dicts)
         if a.out_dz:
-            safe = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in name)
-            write_dz_geotiff(r, os.path.join(a.out_dz, f"{safe}_cutfill.tif"), surf.crs)
-    dicts = []
-    for _, r, settings in results:
-        d = r.to_dict()
-        d["settings"] = {k: (v.value if hasattr(v, "value") else v) for k, v in vars(settings).items()}
-        dicts.append(d)
+            folder = os.path.join(a.out_dz, _safe(site)) if multi else a.out_dz
+            os.makedirs(folder, exist_ok=True)
+            for _, r, _s in results:
+                write_dz_geotiff(r, os.path.join(folder, f"{_safe(r.name)}_cutfill.tif"), surf.crs)
     if a.out_json:
+        if multi:
+            doc = {"sites": [{"site": site, "surface": path, "surface_info": surf.info, "results": dicts}
+                             for (site, surf, path, _), dicts in zip(groups, per_group)]}
+        else:
+            _, surf, path, _ = groups[0]
+            doc = {"surface": path, "surface_info": surf.info, "results": per_group[0]}
         with open(a.out_json, "w") as f:
-            json.dump({"surface": surface_path, "surface_info": surf.info, "results": dicts}, f, indent=2,
-                      default=float)
+            json.dump(doc, f, indent=2, default=float)
     if a.out_csv:
-        write_results_csv(a.out_csv, dicts)
+        write_results_csv(a.out_csv, all_dicts)
     if a.out_geojson:
-        write_results_geojson(a.out_geojson, [(p, d) for (p, _, _), d in zip(results, dicts)], surf.crs)
-    vec = [(r.name, p, r) for p, r, _ in results]
+        crss = [g[1].crs for g in groups]
+        same_crs = all(c == crss[0] for c in crss)
+        if not multi or same_crs:
+            items = [(p, d) for (_, _, _, res), dicts in zip(groups, per_group) for (p, _, _), d in zip(res, dicts)]
+            write_results_geojson(a.out_geojson, items, crss[0])
+        else:
+            for (site, surf, _, res), dicts in zip(groups, per_group):
+                write_results_geojson(_per_site_path(a.out_geojson, site), [(p, d) for (p, _, _), d in zip(res, dicts)],
+                                      surf.crs)
     for fmt in ("dxf", "kml", "shp", "gpkg"):
         out = getattr(a, f"out_{fmt}", None)
-        if out:
-            from .exports import export
+        if not out:
+            continue
+        from .exports import export
 
-            info = export(out, fmt, vec, surf, contour_interval=getattr(a, "contours", None), units=units)
+        for site, surf, _, results in groups:
+            target = _per_site_path(out, site) if multi else out
+            vec = [(r.name, p, r) for p, r, _ in results]
+            info = export(target, fmt, vec, surf, contour_interval=getattr(a, "contours", None), units=units)
             if not a.quiet:
                 extra = f", {info['contours']} contour lines" if info.get("contours") else ""
-                print(f"Wrote {out} ({info['volumes']} volumes{extra})", file=sys.stderr)
+                print(f"Wrote {target} ({info['volumes']} volumes{extra})", file=sys.stderr)
+
+
+def _compute_and_write(a, surf, surface_path, jobs):
+    """Single surface: compute jobs [(name, polygon, VolumeSettings)], print summaries, write outputs."""
+    results = _compute(a, surf, jobs)
+    _write_outputs(a, [(None, surf, surface_path, results)])
     return [(p, r) for p, r, _ in results]
 
 
-def run_report(a) -> list:
-    from .project import load_project
+def _site_surface(a, project_path, st, override=None):
+    """Load one site's surface: its processed-surface cache if usable, else the file. -> (surface, path)."""
+    from .cache import load_surface_cache, usable_cache
     from .surface import POINT_CLOUD_EXT
 
-    from .cache import load_surface_cache, usable_cache
-
-    proj = load_project(a.project)
-    if not a.surface and not a.no_cache:
-        cp, reason = usable_cache(a.project, proj.surface_path or proj.surface_stored_path, proj.surface_kwargs)
+    ref = st.surface_path or st.surface_stored_path
+    if not override and not getattr(a, "no_cache", False):
+        cp, reason = usable_cache(project_path, ref, st.surface_kwargs, st.cache_key)
         if cp:
             if not a.quiet:
                 print(f"Using processed surface cache {os.path.basename(cp)} ({reason})", file=sys.stderr)
-            surf = load_surface_cache(cp)
-            jobs = [(v.name, v.polygon, v.settings) for v in proj.volumes]
-            out = _compute_and_write(a, surf, proj.surface_path or proj.surface_stored_path, jobs)
-            _pdf(a, proj, surf, out)
-            return out
+            return load_surface_cache(cp), ref
         if not a.quiet and reason not in ("no cache",):
             print(f"Not using the cache: {reason}", file=sys.stderr)
-    path = a.surface or proj.surface_path
+    path = override or st.surface_path
     if not path:
-        missing = proj.surface_stored_path or "(none saved)"
-        raise SystemExit(f"Surface not found: {missing}. Pass --surface to point at it.")
+        missing = st.surface_stored_path or "(none saved)"
+        hint = (f"Pass --site \"{st.name}\" --surface FILE to point at it, or leave the site out with --site."
+                if getattr(a, "_multi", False) else "Pass --surface to point at it.")
+        raise SystemExit(f"Surface not found{f' for site “{st.name}”' if getattr(a, '_multi', False) else ''}: "
+                         f"{missing}. {hint}")
     is_pc = os.path.splitext(path)[1].lower() in POINT_CLOUD_EXT
-    kwargs = dict(proj.surface_kwargs) if is_pc else {}
+    kwargs = dict(st.surface_kwargs) if is_pc else {}
 
     def prog(msg, frac):
         if not a.quiet:
@@ -176,13 +261,51 @@ def run_report(a) -> list:
     surf = load_surface(path, progress=prog, **kwargs)
     if not a.quiet:
         print(file=sys.stderr)
-    jobs = [(v.name, v.polygon, v.settings) for v in proj.volumes]
-    out = _compute_and_write(a, surf, path, jobs)
-    _pdf(a, proj, surf, out)
-    return out
+    return surf, path
 
 
-def _pdf(a, proj, surf, results):
+def run_report(a) -> list:
+    """Recompute every volume of every site (or the sites named with --site); returns [(polygon, result)]."""
+    from .project import load_project
+
+    proj = load_project(a.project)
+    if getattr(a, "list_sites", False):
+        for st in proj.sites:
+            print(f"{st.name}\t{len(st.volumes)} volumes\t{st.surface_path or st.surface_stored_path or '(no surface)'}")
+        return []
+    names = getattr(a, "site", None) or []
+    try:
+        sites = [proj.site(n) for n in names] if names else list(proj.sites)
+    except KeyError as e:
+        raise SystemExit(str(e.args[0]))
+    if a.surface and len(sites) > 1:
+        raise SystemExit("--surface replaces one site's surface: choose the site with --site NAME.")
+    a._multi = len(sites) > 1
+    groups = []
+    want_acc = bool(getattr(a, "out_pdf", None)) and not getattr(a, "no_accuracy", False)
+    for st in sites:
+        if not st.volumes and not (want_acc and st.accuracy.get("points")):
+            if not a.quiet:
+                print(f"Site “{st.name}” has no volumes; skipped.", file=sys.stderr)
+            continue
+        if a._multi:
+            print(f"== {st.name} ==")
+        surf, path = _site_surface(a, a.project, st, override=a.surface)
+        results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes])
+        groups.append((st, surf, path, results))
+    if not groups:
+        raise SystemExit("No volumes to compute.")
+    with_vols = [g for g in groups if g[3]]
+    if len(with_vols) == 1:  # one site: outputs exactly as for a single-site project
+        st, surf, path, results = with_vols[0]
+        _write_outputs(a, [(None, surf, path, results)])
+    elif with_vols:
+        _write_outputs(a, [(st.name, surf, path, results) for st, surf, path, results in with_vols])
+    _pdf(a, proj, groups)
+    return [(p, r) for _st, _s, _p, results in groups for p, r, _ in results]
+
+
+def _pdf(a, proj, groups):
     if not getattr(a, "out_pdf", None):
         return
     from types import SimpleNamespace
@@ -194,11 +317,24 @@ def _pdf(a, proj, surf, results):
     if a.no_3d:
         meta.include_3d = False
     units = (proj.view or {}).get("volume_units") or parse_volume_units(a.units)
-    vols = [SimpleNamespace(name=v.name, polygon=v.polygon, settings=v.settings, result=r, display=v.display)
-            for v, (_p, r) in zip(proj.volumes, results)]
-    info = build_report(a.out_pdf, surf, vols, meta, units=units)
+    vols = [SimpleNamespace(name=v.name, polygon=v.polygon, settings=v.settings, result=r, display=v.display,
+                            site=st.name, surface=surf)
+            for st, surf, _path, results in groups for v, (_p, r, _s) in zip(st.volumes, results)]
+    accuracy = []
+    if meta.include_accuracy and not getattr(a, "no_accuracy", False):
+        from .accuracy import AccuracySettings, CheckPoint
+
+        for st, surf, _path, _results in groups:
+            if st.accuracy.get("points"):
+                accuracy.append({"site": st.name if len(groups) > 1 else "", "surface": surf,
+                                 "points": [CheckPoint.from_dict(p) for p in st.accuracy["points"]],
+                                 "settings": AccuracySettings.from_dict(st.accuracy.get("settings"))})
+    if not vols and meta.title == ReportMeta().title:
+        meta.title = "Positional Accuracy Report"
+    info = build_report(a.out_pdf, None, vols, meta, units=units, accuracy=accuracy)
     if not a.quiet:
-        print(f"Wrote {a.out_pdf} ({info['pages']} pages, {info['views_3d']} 3D views)", file=sys.stderr)
+        print(f"Wrote {a.out_pdf} ({info['pages']} pages, {info['sites']} site{'s' if info['sites'] != 1 else ''}, "
+              f"{info['views_3d']} 3D views)", file=sys.stderr)
 
 
 def run_selftest() -> bool:
@@ -226,11 +362,95 @@ def run_selftest() -> bool:
     return ok
 
 
+def run_accuracy(a) -> dict:
+    from .accuracy import (COVER_VEGETATED, ROLE_CONTROL, AccuracySettings, auto_mark, make_points, read_points,
+                           residuals, statement, statistics, summary_lines, table_rows, write_csv)
+    from .units import units_from_crs
+
+    def prog(msg, frac):
+        if not a.quiet:
+            print(f"\r[{frac * 100:5.1f}%] {msg:<60}", end="", file=sys.stderr, flush=True)
+
+    surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
+                        exclude_classes=_int_list(a.exclude_classes) or (),
+                        include_classes=_int_list(a.include_classes), progress=prog)
+    if not a.quiet:
+        print(file=sys.stderr)
+    u = units_from_crs(surf.crs)
+    zf = 1.0
+    if a.z_units:
+        zf = {"m": 1.0, "usft": 1200 / 3937, "ft": 0.3048}[a.z_units] / (u.z_to_m or 1.0)
+    rows, order = read_points(a.points, a.order, bounds=surf.bounds)
+    pts = make_points(rows, a.points_crs, surf.crs if a.points_crs else None, zf)
+    ctrl = {n.strip() for n in (a.control or "").split(",") if n.strip()}
+    veg = {n.strip() for n in (a.vegetated or "").split(",") if n.strip()}
+    for p in pts:
+        if p.name in ctrl:
+            p.role = ROLE_CONTROL
+        if p.name in veg:
+            p.cover = COVER_VEGETATED
+    st = AccuracySettings(a.survey_rmse_h, a.survey_rmse_v, a.target_h, a.target_v, a.legacy_95,
+                          a.target_size or 0.0, a.target)
+    if a.horizontal != "none":
+        image = tr = None
+        if a.horizontal == "ortho":
+            if not a.ortho:
+                raise SystemExit("--horizontal ortho needs --ortho FILE")
+            image, tr = _ortho_grey(a.ortho, surf)
+        found = auto_mark(surf, pts, image, tr, a.target_size or 0.0, a.target)
+        if not a.quiet:
+            print(f"Found {found} of {len(pts)} targets automatically — check them (e.g. in the app) before "
+                  "relying on the horizontal result.", file=sys.stderr)
+    res = residuals(surf, pts)
+    to_cm = u.xy_to_m * 100 if u.xy_to_m == u.xy_to_m else None
+    stats = statistics(pts, res, st, fmt=(lambda x: f"{x * to_cm:.1f} cm") if to_cm else None)
+    lines = summary_lines(stats, u.xy_name, to_cm)
+    print("\n".join(lines))
+    stmt = statement(stats, to_cm or 100.0, st)
+    print("\n" + stmt)
+    if a.out_csv:
+        write_csv(a.out_csv, pts, res, stats, u.xy_name, to_cm)
+    if a.out_json:
+        with open(a.out_json, "w") as f:
+            json.dump({"surface": a.surface, "points": a.points, "columns": order, "settings": vars(st),
+                       "statistics": stats, "statement": stmt, "residuals": table_rows(pts, res)}, f, indent=2,
+                      default=float)
+    if a.out_pdf:
+        from .report import ReportMeta, build_report
+
+        info = build_report(a.out_pdf, surf, [], ReportMeta(title="Positional Accuracy Report"),
+                            accuracy=[{"site": "", "surface": surf, "points": pts, "settings": st}])
+        if not a.quiet:
+            print(f"Wrote {a.out_pdf} ({info['pages']} pages)", file=sys.stderr)
+    return stats
+
+
+def _ortho_grey(path, surf):
+    """Whole orthophoto as a greyscale image in the surface's CRS (reprojected if needed)."""
+    import numpy as np
+    import rasterio
+    from rasterio.vrt import WarpedVRT
+
+    with rasterio.open(path) as src:
+        same = surf.crs is None or src.crs == surf.crs
+        ds = src if same else WarpedVRT(src, crs=surf.crs)
+        try:
+            bands = [1, 2, 3] if ds.count >= 3 else [1]
+            arr = ds.read(bands).astype("float32")
+            tr = ds.transform
+        finally:
+            if not same:
+                ds.close()
+    return np.mean(arr, axis=0), tr
+
+
 def main(argv=None):
     p = build_parser()
     a = p.parse_args(argv)
     if a.cmd == "compute":
         run_compute(a)
+    elif a.cmd == "accuracy":
+        run_accuracy(a)
     elif a.cmd == "report":
         run_report(a)
     elif a.cmd == "selftest":

@@ -225,6 +225,17 @@ class View3DPanel(QWidget):
         self._draw_draft()
         self.plotter.render()
 
+    def clear_scene(self):
+        """Empty the view (the active site has no surface)."""
+        if not self.ok:
+            return
+        self.cancel_drawing()
+        self.plotter.clear_actors()
+        self.surface = None
+        self.origin = None
+        self._framed = False
+        self.plotter.render()
+
     # ------------------------------------------------------------------ picking
     def pick(self, x, y):
         """Map XYZ of the terrain under display pixel (x, y) by ray-marching the surface grid."""

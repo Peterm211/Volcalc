@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
 
 from ..exports import FORMATS
 
-SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"), ("selected", "Selected volume only"))
+SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"), ("selected", "Selected volumes"))
 
 HINTS = {
     "dxf": "3D perimeters draped on the terrain, labels with volumes, and contours at their elevation "
@@ -18,9 +18,31 @@ HINTS = {
 }
 
 
+def fill_scopes(combo, scope: str, n_selected: int, scopes=SCOPES, n_sites: int = 1):
+    """Volume scope choices; 'Selected' shows how many and is unavailable when nothing computed is selected.
+    With several sites, 'all' means this site, and an 'All sites' choice is added if the caller lists it."""
+    for key, label in scopes:
+        if key == "all_sites" and n_sites < 2:
+            continue
+        if key == "selected":
+            label = f"{label} ({n_selected})"
+        elif key == "all_sites":
+            label = f"{label} ({n_sites})"
+        elif n_sites > 1 and key == "all":
+            label = "All computed volumes — this site"
+        elif n_sites > 1 and key == "visible":
+            label = "Visible volumes — this site"
+        combo.addItem(label, key)
+        if key == "selected" and n_selected == 0:
+            combo.model().item(combo.count() - 1).setEnabled(False)
+    if scope == "selected" and n_selected == 0:
+        scope = "all"
+    combo.setCurrentIndex(max(0, combo.findData(scope)))
+
+
 class ExportDialog(QDialog):
     def __init__(self, default_interval: float, z_unit: str, fmt: str = "dxf", contours: bool = True,
-                 parent=None):
+                 scope: str = "all", n_selected: int = 0, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Export Perimeters & Contours")
         lay = QVBoxLayout(self)
@@ -30,8 +52,7 @@ class ExportDialog(QDialog):
             self.fmt.addItem(label, key)
         self.fmt.setCurrentIndex(max(0, self.fmt.findData(fmt)))
         self.scope = QComboBox()
-        for key, label in SCOPES:
-            self.scope.addItem(label, key)
+        fill_scopes(self.scope, scope, n_selected)
         self.contours = QCheckBox("Include contours of the piles")
         self.contours.setChecked(contours)
         self.interval = QDoubleSpinBox()

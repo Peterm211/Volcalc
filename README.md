@@ -49,11 +49,48 @@ You can also use the ArcGIS Pro Python environment (clone it first).
 
    **File ▸ Export** also writes CSV, GeoJSON with settings (re-importable), a JSON report and a cut/fill GeoTIFF.
 9. **Rename** a volume by pressing `F2`, clicking the name of the selected volume, using the right-click menu, or editing the **Name** field in Settings. Names are kept unique automatically. The right-click menu also has Settings, Compute, Zoom to, Duplicate (`Ctrl+D`) and Delete.
+10. **Select several volumes** with `Ctrl`+click, `Shift`+click or `Ctrl+A`. The results panel then shows their combined net volume, and Delete, Compute and Zoom act on all of them (one undo step for a multiple delete). Right-click ▸ **Export selected**, or **Volume ▸ Export Selected Volumes**, writes a PDF report, CSV, GeoJSON, JSON or DXF/KML/SHP/GPKG for just those volumes.
+
+### Accuracy assessment (GCPs / checkpoints)
+
+**Tools ▸ Accuracy Assessment** (`Ctrl+Shift+A`) tests the active site's surface against surveyed points, vertically and horizontally, following the ASPRS Positional Accuracy Standards for Digital Geospatial Data, Edition 2, Version 2 (2024).
+
+1. **Load points.** Use a CSV/TXT in P,N,E,Z,D order (the usual survey export) or P,E,N,Z,D; a header row is recognised. Without a header, VolCalc picks the order that puts the points on the surface. If the points are in another coordinate system (e.g. `EPSG:4326` or a state plane), give it and they are reprojected. Elevation units can differ from the surface's.
+2. **Mark control points.** Points used as control in processing go in the **Role** column as **Control**: they are listed but not counted, since checkpoints must be independent. Descriptions containing "GCP" or "control" are set automatically. Points in vegetation go in the **Cover** column as **Vegetated**, and are reported as VVA, separately from open-terrain NVA.
+3. **Vertical** residuals (surface − survey) are immediate. Points on steep ground (over 10% measured over about 1 m), in a gap-filled void or outside the surface are flagged.
+4. **Horizontal:** each target is shown in a zoomed view on a hillshade, LiDAR intensity or orthophoto backdrop (**Orthophoto…** loads a GeoTIFF; it is reprojected if needed).
+   - Click the target. With **Snap to target**, VolCalc moves the click to the target's centre: the centroid of a bright square or disc, or the crossing point of a checkerboard. **Target** and its width (default 0.6 m) set what to look for.
+   - **Find all** searches near every unmarked point automatically. Check each find; click again to correct one.
+   - Snapping needs the target to be at least about 6 pixels wide. If it finds no clear target, the mark stays where you clicked.
+5. **Results** show RMSEx, RMSEy, RMSEH = √(RMSEx² + RMSEy²), RMSEz, and RMSEV for NVA and VVA, plus RMSE3D = √(RMSEx² + RMSEy² + RMSEz²), with means and standard deviations. When you enter the survey accuracy, each RMSE is shown both from the residuals alone and with the survey accuracy included. The window also shows the report statement worded as ASPRS Edition 2 asks for it (**Copy statement**).
+   - **Settings…** adds the checkpoint survey's own accuracy in quadrature, as Edition 2 requires.
+   - Setting a target accuracy class turns on pass/fail, the mean-error check (under 25% of the target) and blunder detection (over 3× the target).
+   - **Settings…** can also add the legacy NSSDA 95% values: 1.7308 × RMSEr horizontally and 1.96 × RMSEz vertically.
+   - With fewer than 30 checkpoints, the statement says so.
+6. **Export CSV…** writes every point's residuals and flags, followed by a table of every RMSE, mean and standard deviation (in the surface's units and cm). The PDF report has an **Accuracy assessment** option: a statistics table, the statement, a residual map (Δz colours, enlarged horizontal arrows) and a residual table. A project with checkpoints but no volumes gives an accuracy-only report.
+
+Checkpoints are drawn on the map as triangles coloured by |Δz| (control points as grey squares; **Tools ▸ Show Checkpoints on Map**). Points, marks and settings are saved per site in the project. Point clouds now also grid their **LiDAR intensity**, which is kept in the processed-surface cache. Caches saved by earlier versions have no intensity: delete the project's `.vccache` file, and the point cloud is reprocessed (with intensity) the next time you open the project; saving rebuilds the cache. Loading a new surface for a site clears its target marks, since they were measured on the old surface.
+
+Command line: `volcalc accuracy site.laz points.csv --horizontal intensity --control GCP3,GCP7 --survey-rmse-v 0.01 --target-v 0.05 --out-csv residuals.csv --out-pdf accuracy.pdf`. Without `--horizontal` it tests elevations only; `--horizontal ortho --ortho ortho.tif` finds targets in an orthophoto. Automatic finds should be checked before you rely on them.
+
+### Sites (several surfaces in one project)
+
+A project can hold several **sites**, for example different yards or quarries. Each site has its own surface (point cloud or DEM), volumes, map view and undo history. Sites can be in different coordinate systems and units.
+
+- **Switch sites** with the **Site** drop-down above the volume list, the **Site** menu, or `Ctrl+PgUp` / `Ctrl+PgDown`.
+- **Add a site:** click **+** (or **Site ▸ New Site…**, `Ctrl+Shift+N`) and choose its surface. A new site takes the surface file's name unless you type one. If you use **File ▸ Open Point Cloud / DEM** while the current site already has a surface, VolCalc asks whether to add the file as a **New Site** or **Replace Surface** (a re-survey of the same site).
+- **Rename, change surface, remove:** the **⋯** button or the **Site** menu. Removing a site can't be undone; the surface file itself is never deleted.
+- **Memory:** only the active site's surface is loaded when you open a project. The others load when you switch to them (from their processed-surface cache when available). At most 3 surfaces stay in memory; computed results are always kept.
+- **Reports and exports for all sites:**
+  - The PDF report's **Volumes to include** list has **All sites**. The report then opens with a totals-by-site table, has one summary table and overview map per site, and names the site on each volume page. If the sites use different native units, the summary uses the first chosen volume unit (e.g. yd³) so the totals add up.
+  - **Export Results CSV / JSON** ask whether to export this site or all sites; the all-sites CSV has a `site` column. GeoJSON offers all sites only when every site shares one coordinate system.
+  - DXF/KML/SHP/GPKG and cut/fill GeoTIFF exports are per site.
+- Projects saved by earlier versions open as a single site named after their surface file. Once saved with several sites, a project needs VolCalc 0.4 or later.
 
 ### Projects
 
 **File ▸ Save Project** (`Ctrl+S`) writes a `.vcproj` file. It holds:
-- a reference to the surface file and the options used to load it
+- each site's name, a reference to its surface file and the options used to load it
 - every volume's perimeter, name, settings, display colours and visibility
 - the 2D map view and 3D tilt
 - the last computed numbers
@@ -62,13 +99,13 @@ You can also use the ArcGIS Pro Python environment (clone it first).
 
 - **The surface is referenced, not copied.** Its path is stored relative to the project, so you can move or share a folder holding both. If the surface can't be found, VolCalc asks you to locate it, or opens the volumes without it.
 - **Changed volumes are flagged.** If recomputed volumes differ from the saved ones (for example, the surface file changed), VolCalc lists them.
-- **Re-surveys:** open the project, then use **File ▸ Open Point Cloud / DEM** to load the new survey. Every volume is recomputed with the same perimeters and settings. Use **Save Project As** to keep both dates.
-- **Faster reopening (processed-surface cache):** with **File ▸ Save Processed Surface With Project** ticked (the default), saving also writes `<project>.vccache`, which holds the gridded, gap-filled surface. Reopening then skips reading and processing the point cloud.
+- **Re-surveys:** open the project, then use **File ▸ Open Point Cloud / DEM** and choose **Replace Surface** to load the new survey. Every volume is recomputed with the same perimeters and settings. Use **Save Project As** to keep both dates.
+- **Faster reopening (processed-surface cache):** with **File ▸ Save Processed Surface With Project** ticked (the default), saving also writes `<project>.vccache` (and `<project>.<site>.vccache` for each further site), which holds the gridded, gap-filled surface. Reopening then skips reading and processing the point cloud.
   - The cache is used only while it still matches the surface file and load options; otherwise the surface is reprocessed and the next save refreshes the cache.
   - If the surface file is missing, the cache alone opens the project, so you can share just the `.vcproj` + `.vccache`.
   - The cache is roughly the size of the LAZ file.
 - **Unsaved changes:** the title bar shows `*`, and VolCalc asks before closing or opening another project.
-- **Batch:** `volcalc report site.vcproj --out-csv volumes.csv` recomputes a saved project without the GUI, using the cache when it's valid (`--no-cache` to skip it). Add `--surface new_survey.laz` to run it against a different survey.
+- **Batch:** `volcalc report site.vcproj --out-csv volumes.csv` recomputes a saved project without the GUI, using the cache when it's valid (`--no-cache` to skip it). It computes every site; `--site "North yard"` (repeatable) limits it to some, and `--list-sites` lists them. With several sites, the CSV gets a `site` column, the JSON a list of sites, cut/fill GeoTIFFs one folder per site, and GeoJSON/DXF/KML/SHP/GPKG one file per site (`volumes_North_yard.dxf`, …). Add `--surface new_survey.laz` (with `--site` if there are several) to run it against a different survey.
 
 Navigation: scroll to zoom, and drag on an empty part of the map (left or middle button) to pan. The toolbar also has pan/zoom tools. Press `Z` to zoom to the selected volume.
 
