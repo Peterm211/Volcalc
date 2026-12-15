@@ -19,7 +19,23 @@ You can also use the ArcGIS Pro Python environment (clone it first).
 
 ## GUI workflow
 
+**Layers & Volumes panel** (right):
+- **Layers** at the top lists what the map shows: the surface (with its symbology), volumes, contours, exclusion areas (each area below it), checkpoints and the measurement.
+  - **Ticks:** each layer's tick shows or hides it. For an exclusion area, the tick turns it on or off (volumes are recomputed).
+  - **Right-click** for its options: symbology, contour settings, export, rename, zoom to…
+  - **+** adds contours, an exclusion area, a measurement or checkpoints.
+  - **−** (or **Delete**) removes the selected contours, exclusion area or measurement.
+- **Volumes** below works as before.
+
+VolCalc opens on the **Home** tab. It has:
+- **New Project…**, **Open Project…** and **Open Point Cloud / DEM…**;
+- your **recent projects**: double-click one to open it, or right-click to show it in its folder, copy its path or remove it from the list;
+- the **user guide (PDF)** and the **changelog**, with what's new in this version.
+
+Opening anything switches to the map. Come back with the **Home** tab or **View ▸ Home** (`Ctrl+Shift+H`). The **Help** menu also opens the user guide (`F1`) and the changelog.
+
 1. **File ▸ Open Point Cloud / DEM…** (`Ctrl+Shift+O`; `.las`, `.laz`, `.tif`). For point clouds you choose grid cell size, cell statistic and class filter. Noise classes 7 and 18 are excluded by default.
+   **Map symbology** (in the map toolbar, saved with the project): **Hillshade**, **Hillshade (colour)**, **Elevation**, **Intensity** or **RGB (true colour)**. Elevation and intensity have a palette and a legend with the value range; **Relief** shades elevation, intensity or RGB with the hillshade. Intensity and RGB need a point cloud with those values; otherwise they are greyed out. The status bar also shows the intensity or RGB under the cursor. *View ▸ Colour hillshade* switches the map to the colour hillshade.
 2. **New Volume** (`N`). Click vertices on the map. To finish, double-click, right-click or press **Enter**. **Backspace** undoes the last vertex and **Esc** cancels.
    The volume computes as soon as the polygon closes.
 3. **Settings…** (`Ctrl+E` or double-click a volume) opens the Volume Settings dialog:
@@ -34,10 +50,17 @@ You can also use the ArcGIS Pro Python environment (clone it first).
    The volume recomputes when you release. **Edit ▸ Undo / Redo** (`Ctrl+Z` / `Ctrl+Y`) covers every change to volumes: drawing, vertex edits, renames, settings, visibility, duplicate, delete and import. While drawing, `Ctrl+Z` removes the last point.
 5. The **3D View** tab shows the point cloud (or DEM) with the cut/fill surfaces.
    - You can draw volumes there too. Click **Draw Volume** (or **New Volume** while on the 3D tab), then click points on the surface. Double-click, right-click or press Enter to finish. Dragging still rotates the view.
+   - **Display options** (second toolbar row, saved with the project):
+     - **Points** on/off, **Size** 1–12 px (changes instantly), **Round** for round points instead of squares.
+     - **Colour**: Automatic (RGB if the cloud has it, otherwise intensity), RGB, Intensity, Elevation, Classification (ASPRS colours) or a single colour (pick it with the swatch).
+     - **Palette** for intensity and elevation: viridis, cividis, plasma, inferno, magma, turbo, terrain, gist earth, greys, and others.
+     - **Surface**: drape the 2D map's **hillshade** (follows *View ▸ Colour hillshade*), an **elevation**-coloured DEM, the **intensity** raster or the **RGB** colours over the terrain mesh. Automatic shows the hillshade for DEMs and nothing under a point cloud. Untick **Points** to see only the surface.
+     - **Checkpoints** (and **Labels**): the accuracy assessment's surveyed points at their surveyed XYZ. Checkpoints are cones whose tip is the surveyed point, coloured by |Δz| as on the 2D map; control points are grey cubes. Labels give the name and Δz.
+     - Options that need data the surface doesn't have (RGB, intensity, classes) are greyed out with a tooltip explaining why.
    - The camera always stays upright. **Lock tilt** (on by default) holds the viewing angle, so dragging only spins around the scene. Set the angle in the **Tilt** box, use **Top** for a straight-down view, or untick the box to tilt freely.
 6. **Volume ▸ Compare all base methods** shows a table of the net volume for every base method, with both vertex and densified perimeters.
 7. **File ▸ Create PDF Report** (`Ctrl+P`): a site report with the title, site, client, survey date, who prepared it, an optional logo and notes. It contains:
-   - a volume summary table with totals and an overview map
+   - a volume summary table with totals and an overview map (labels are placed so they don't overlap, with leader lines and a smaller font where piles are crowded)
    - optionally, a page per volume with a cut/fill map, a 3D view, the results and the diagnostics
    - a short method statement
 
@@ -51,11 +74,42 @@ You can also use the ArcGIS Pro Python environment (clone it first).
 9. **Rename** a volume by pressing `F2`, clicking the name of the selected volume, using the right-click menu, or editing the **Name** field in Settings. Names are kept unique automatically. The right-click menu also has Settings, Compute, Zoom to, Duplicate (`Ctrl+D`) and Delete.
 10. **Select several volumes** with `Ctrl`+click, `Shift`+click or `Ctrl+A`. The results panel then shows their combined net volume, and Delete, Compute and Zoom act on all of them (one undo step for a multiple delete). Right-click ▸ **Export selected**, or **Volume ▸ Export Selected Volumes**, writes a PDF report, CSV, GeoJSON, JSON or DXF/KML/SHP/GPKG for just those volumes.
 
+### Measure, contours and exclusion areas
+
+- **Measure** (**Tools ▸ Measure**, `M`) opens a panel with three tools. The numbers update as you move the mouse, and **Copy** copies them as text.
+  - **Distance:** click points along a path, then double-click, right-click or press Enter. It gives:
+    - horizontal length and length along the ground (3D);
+    - slope distance and height difference (Δz) between the ends;
+    - grade (% and degrees) and min/max elevation;
+    - per segment: length, Δz, grade and grid azimuth.
+  - **Area:** gives the 2D area (also in acres or hectares), the surface (3D) area, the perimeter and the min/mean/max elevation.
+  - **Point:** gives spot elevations, with the distance and Δz between consecutive points.
+  - The tool stays on for the next measurement. **Esc** drops the one in progress, and a second **Esc** leaves the tool.
+  - If heights and horizontal distances are in different units, 3D lengths and areas convert the heights first.
+- **Contours** (**View ▸ Contours**, `Ctrl+Shift+C`; set up in **Tools ▸ Contours…**): contour lines over the whole surface, drawn on the map.
+  - **Interval:** automatic (a round value giving about 25 contours) or your own.
+  - **Index contours:** every Nth line (default 5) is drawn thicker and labelled, with labels re-placed as you zoom.
+  - **Base elevation** and **Smoothing** (none, light, medium, strong): smoothing removes LiDAR noise from the lines but doesn't change volumes.
+  - **Export…** (or **Tools ▸ Export Contours…**) writes DXF, GeoPackage, Shapefile or GeoJSON. The DXF has polylines at their elevations on layers `C-TOPO-MINR` and `C-TOPO-MAJR`, plus labels on `C-TOPO-TEXT`. GIS files get `elev` and `type` fields.
+  - The PDF report can draw the contours on its maps (**Contours on the maps** in the report dialog). The settings are saved with the project.
+  - **In the Layers list:** contours appear as their own layer. Untick to hide them, double-click for the settings, or **−** / right-click ▸ **Remove contours** to take them off the map and the list.
+  - **Drawing speed:** on the map, only the contours in view are drawn, simplified to the screen's resolution. Zoomed out, the smallest loops are left out (index contours first) until you zoom in, so rough surfaces with tens of thousands of contour loops still pan and zoom smoothly. Exports always contain every line at full detail.
+- **Exclusion areas** (**Tools ▸ Exclusion Areas**) remove things that aren't ground (a loader on a pile, a truck, a conveyor or people) from the surface.
+  - **Drawing one:** **Draw Exclusion Area** (`X`): click around the object, a little outside it, then double-click to finish.
+  - **What it does:** inside the area, the surface is removed and interpolated linearly from the ground around it, the same way data gaps are filled. Volumes that touch it are recomputed. 3D points inside it are hidden, and contours and measurements follow the corrected surface.
+  - **On the map:** areas are hatched in purple. Right-click one to turn it off (its outline stays), rename it or delete it. The menu also lists them with on/off ticks, imports polygons (GeoJSON, SHP, GPKG, CSV) and removes them all. **Ctrl+Z** undoes any change.
+  - **In results:** each volume shows how much of its area was excluded (**Excluded areas**: results, report, CSV and JSON), with a warning above 25%.
+  - **Saving:** areas belong to the site and are saved with the project. The processed-surface cache keeps the surface as loaded, so areas can be changed at any time.
+  - **Command line:** `volcalc compute … --exclude areas.geojson`. `volcalc report` applies each site's saved areas.
+
 ### Accuracy assessment (GCPs / checkpoints)
 
 **Tools ▸ Accuracy Assessment** (`Ctrl+Shift+A`) tests the active site's surface against surveyed points, vertically and horizontally, following the ASPRS Positional Accuracy Standards for Digital Geospatial Data, Edition 2, Version 2 (2024).
 
-1. **Load points.** Use a CSV/TXT in P,N,E,Z,D order (the usual survey export) or P,E,N,Z,D; a header row is recognised. Without a header, VolCalc picks the order that puts the points on the surface. If the points are in another coordinate system (e.g. `EPSG:4326` or a state plane), give it and they are reprojected. Elevation units can differ from the surface's.
+1. **Load points.** Use a CSV/TXT in P,N,E,Z,D order (the usual survey export) or P,E,N,Z,D; a header row is recognised. Without a header, VolCalc picks the order that puts the points on the surface. Choose whether the file's points are checkpoints, control points (GCPs) or decided by their description. With points already loaded you can **add** another file's points (e.g. GCPs to checkpoints) instead of replacing them.
+   - **Coordinate systems:** set the points' **horizontal** system (EPSG code, e.g. `6589`, or `6318` for NAD83(2011) lat/long) and **vertical** datum: same as the surface, **ellipsoidal heights** (GNSS), or NAVD88 / NGVD29 / CGVD2013 / EGM2008 or any vertical EPSG code. If the surface file doesn't carry a vertical datum, set it under **Surface ▸ Vertical** (saved per site).
+   - **Geoid models:** ellipsoidal heights ↔ NAVD88 needs a geoid grid (e.g. `us_noaa_g2018u0.tif`, GEOID18). VolCalc never falls back to a conversion without the geoid on its own: **Download geoid model** fetches it from cdn.proj.org once, or **Add grid file…** uses a copy you have. The preview shows the median surface-minus-point difference, which flags a wrong datum.
+   - The conversion used is listed in the summary, CSV and PDF report.
 2. **Mark control points.** Points used as control in processing go in the **Role** column as **Control**: they are listed but not counted, since checkpoints must be independent. Descriptions containing "GCP" or "control" are set automatically. Points in vegetation go in the **Cover** column as **Vegetated**, and are reported as VVA, separately from open-terrain NVA.
 3. **Vertical** residuals (surface − survey) are immediate. Points on steep ground (over 10% measured over about 1 m), in a gap-filled void or outside the surface are flagged.
 4. **Horizontal:** each target is shown in a zoomed view on a hillshade, LiDAR intensity or orthophoto backdrop (**Orthophoto…** loads a GeoTIFF; it is reprojected if needed).
@@ -69,9 +123,9 @@ You can also use the ArcGIS Pro Python environment (clone it first).
    - With fewer than 30 checkpoints, the statement says so.
 6. **Export CSV…** writes every point's residuals and flags, followed by a table of every RMSE, mean and standard deviation (in the surface's units and cm). The PDF report has an **Accuracy assessment** option: a statistics table, the statement, a residual map (Δz colours, enlarged horizontal arrows) and a residual table. A project with checkpoints but no volumes gives an accuracy-only report.
 
-Checkpoints are drawn on the map as triangles coloured by |Δz| (control points as grey squares; **Tools ▸ Show Checkpoints on Map**). Points, marks and settings are saved per site in the project. Point clouds now also grid their **LiDAR intensity**, which is kept in the processed-surface cache. Caches saved by earlier versions have no intensity: delete the project's `.vccache` file, and the point cloud is reprocessed (with intensity) the next time you open the project; saving rebuilds the cache. Loading a new surface for a site clears its target marks, since they were measured on the old surface.
+Checkpoints are drawn in the 3D view too (cones at their surveyed elevation; **Checkpoints** in the 3D toolbar). On the map they are triangles coloured by |Δz| (control points as grey squares; **Tools ▸ Show Checkpoints on Map**). Points, marks and settings are saved per site in the project. Point clouds now also grid their **LiDAR intensity**, which is kept in the processed-surface cache. Caches saved by earlier versions have no intensity (and caches from before 0.6 have no per-point intensity or class for the 3D colour options): delete the project's `.vccache` file, and the point cloud is reprocessed (with intensity) the next time you open the project; saving rebuilds the cache. Loading a new surface for a site clears its target marks, since they were measured on the old surface.
 
-Command line: `volcalc accuracy site.laz points.csv --horizontal intensity --control GCP3,GCP7 --survey-rmse-v 0.01 --target-v 0.05 --out-csv residuals.csv --out-pdf accuracy.pdf`. Without `--horizontal` it tests elevations only; `--horizontal ortho --ortho ortho.tif` finds targets in an orthophoto. Automatic finds should be checked before you rely on them.
+Command line: `volcalc accuracy site.laz points.csv --horizontal intensity --control GCP3,GCP7 --survey-rmse-v 0.01 --target-v 0.05 --out-csv residuals.csv --out-pdf accuracy.pdf`. GNSS points in lat/long with ellipsoidal heights: `--points-crs EPSG:6318 --points-vcrs ellipsoid --surface-vcrs EPSG:5703` (add `--download-geoid` the first time); `--gcps gcps.csv` adds a file of control points. Without `--horizontal` it tests elevations only; `--horizontal ortho --ortho ortho.tif` finds targets in an orthophoto. Automatic finds should be checked before you rely on them.
 
 ### Sites (several surfaces in one project)
 
@@ -97,6 +151,22 @@ A project can hold several **sites**, for example different yards or quarries. E
 
 **File ▸ Open Project** (`Ctrl+O`, or **Open Recent**) reloads the surface and recomputes every volume.
 
+**Project folders.** **File ▸ New Project…** and **Save Project As…** ask for a project name and a location.
+With **Create a project folder** ticked (the default), VolCalc makes one folder that holds everything:
+
+```
+North yard 2026-12\
+  North yard 2026-12.vcproj     the project
+  North yard 2026-12.vccache    processed surface (if saved with the project)
+  data\                         surfaces, orthophotos, report logo (copies)
+  exports\                      default place for CSV, GeoJSON, DXF, contours … exports
+  reports\                      default place for PDF reports
+```
+
+- **Copying the data files:** **Copy the project's data files into its data folder** copies every surface (with its world file, `.aux.xml`, overviews and LAS index), the accuracy-assessment orthophotos and the report logo. The dialog lists them with their sizes and warns if the drive is short of space. Copying shows progress and can be cancelled. The originals are never moved or changed. The project then points at the copies, with paths stored relative to the project file, so the whole folder can be moved, zipped or shared.
+- **Files added later:** if you load a surface or orthophoto from elsewhere, saving says so, and **File ▸ Gather Data Files into Project Folder…** copies it in.
+- **Not now:** in the New Project dialog, **Not now** starts the project without saving it yet, as before.
+
 - **The surface is referenced, not copied.** Its path is stored relative to the project, so you can move or share a folder holding both. If the surface can't be found, VolCalc asks you to locate it, or opens the volumes without it.
 - **Changed volumes are flagged.** If recomputed volumes differ from the saved ones (for example, the surface file changed), VolCalc lists them.
 - **Re-surveys:** open the project, then use **File ▸ Open Point Cloud / DEM** and choose **Replace Surface** to load the new survey. Every volume is recomputed with the same perimeters and settings. Use **Save Project As** to keep both dates.
@@ -107,11 +177,25 @@ A project can hold several **sites**, for example different yards or quarries. E
 - **Unsaved changes:** the title bar shows `*`, and VolCalc asks before closing or opening another project.
 - **Batch:** `volcalc report site.vcproj --out-csv volumes.csv` recomputes a saved project without the GUI, using the cache when it's valid (`--no-cache` to skip it). It computes every site; `--site "North yard"` (repeatable) limits it to some, and `--list-sites` lists them. With several sites, the CSV gets a `site` column, the JSON a list of sites, cut/fill GeoTIFFs one folder per site, and GeoJSON/DXF/KML/SHP/GPKG one file per site (`volumes_North_yard.dxf`, …). Add `--surface new_survey.laz` (with `--site` if there are several) to run it against a different survey.
 
-Navigation: scroll to zoom, and drag on an empty part of the map (left or middle button) to pan. The toolbar also has pan/zoom tools. Press `Z` to zoom to the selected volume.
+Navigation: scroll to zoom, and drag on an empty part of the map (left or middle button) to pan. The map toolbar has **Full extent**, **Zoom to box** (drag a rectangle) and **Save image…** (PNG of the current view). Press `Z` to zoom to the selected volume and `Home` for the whole surface.
+
+The 2D map is drawn with Qt (pyqtgraph) rather than matplotlib, so panning and zooming stay smooth with large surfaces and dense contours. *View ▸ Hardware-accelerated 2D map (OpenGL)* draws it on the graphics card instead; it is off by default, and VolCalc switches it back off by itself on computers without OpenGL (e.g. some remote desktops).
 
 ## Standalone Windows exe
 
 Double-click `packaging\build_windows.bat` (needs x64 Python 3.11–3.13). It creates a build venv, runs PyInstaller and self-tests the result.
+
+The first build takes a few minutes. Later builds reuse the build environment and PyInstaller's cache (in `.build-cache`):
+- If only VolCalc's own code changed, the rebuild takes seconds, because VolCalc's code is copied into the app rather than re-analysed.
+- A new library import, a library upgrade or a spec change re-runs the analysis automatically, taking about a minute.
+
+Options (they can be combined, e.g. `build_windows.bat update clean`):
+- `update`: install or upgrade the build libraries;
+- `clean`: rebuild from scratch;
+- `nozip`: skip the zip, which is now made with Windows' built-in `tar` and is much faster than before;
+- `notest`: skip the frozen self-test.
+
+If builds are still slow, Windows Security scanning every file is the usual cause: adding the project folder to its exclusions typically halves the time.
 You end up with `dist\VolCalc\` (about 0.7–1 GB unzipped, because Qt and VTK are large) containing:
 
 - `VolCalc.exe` — the desktop app; copy the whole `VolCalc` folder to any Windows PC, no Python needed
@@ -129,7 +213,12 @@ volcalc compute site.laz --polygons piles.shp --base triangulated --res 0.25 \
 Options: `--base {triangulated,fit_plane,average,lowest,highest,custom}`, `--custom-z`, `--perimeter densified --densify 1.0`,
 `--vertex-radius 0.5`, `--sigma-z 0.1`, `--stat {mean,max,min,median,tin}`, `--include-classes 1,2`, `--z-unit usft`,
 `--units yd3,m3,ft3,usft3` (printed units; CSV always has all).
-CAD/GIS outputs: `--out-dxf`, `--out-kml`, `--out-shp`, `--out-gpkg`, with `--contours INTERVAL` to add contours.
+CAD/GIS outputs: `--out-dxf`, `--out-kml`, `--out-shp`, `--out-gpkg`, with `--contours INTERVAL` to add contours of each pile.
+`--exclude areas.geojson` removes exclusion areas (vehicles, equipment) from the surface first.
+
+Site contours: `volcalc contours site.laz contours.dxf --interval 0.5 --index 5 --smoothing light` (or a `.gpkg`, `.shp`,
+`.geojson`; the surface can also be a project, with `--site NAME`, whose saved exclusion areas are applied).
+`--clip boundary.geojson` keeps only the part inside a boundary; `--exclude FILE` interpolates across exclusion areas.
 
 For a saved project, `volcalc report site.vcproj --out-pdf report.pdf` writes the PDF report using the details saved in the project (`--no-3d` leaves out the 3D views). It accepts the same `--out-*` options.
 

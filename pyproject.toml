@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "volcalc"
-version = "0.5.0"
+version = "0.8.0"
 description = "Stockpile / cut-fill volume estimation from LiDAR point clouds and DEMs"
 readme = "README.md"
 license = {text = "MIT"}
@@ -28,7 +28,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gui = ["PySide6>=6.5", "pyvista>=0.42", "pyvistaqt>=0.11"]
+gui = ["PySide6>=6.5", "pyqtgraph>=0.13.7", "pyvista>=0.42", "pyvistaqt>=0.11"]
 vector = ["pyogrio>=0.7"]    # Shapefile / GeoPackage perimeters
 all = ["volcalc[gui,vector]"]
 dev = ["pytest"]

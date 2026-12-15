@@ -8,11 +8,12 @@ folder; each package's full licence text is in its `*.dist-info` folder there.
 |---|---|---|
 | Qt for Python (PySide6, shiboken6) and Qt | desktop interface | LGPL-3.0 (or GPL-2.0/3.0) |
 | VTK | 3D rendering | BSD-3-Clause |
+| pyqtgraph | 2D map drawing | MIT |
 | PyVista, pyvistaqt | 3D scenes | MIT |
 | QtPy | Qt binding layer | MIT |
 | NumPy | arrays | BSD-3-Clause (and bundled MIT/Zlib/0BSD/CC0 parts) |
 | SciPy | interpolation, image processing | BSD-3-Clause |
-| Matplotlib (incl. DejaVu fonts) | 2D map, report maps | Matplotlib licence (PSF-based); DejaVu fonts: Bitstream Vera licence |
+| Matplotlib (incl. DejaVu fonts) | report maps, colour palettes, charts | Matplotlib licence (PSF-based); DejaVu fonts: Bitstream Vera licence |
 | contourpy | contours | BSD-3-Clause |
 | Shapely (GEOS) | geometry | BSD-3-Clause (GEOS: LGPL-2.1) |
 | rasterio (GDAL) | GeoTIFF / DEM reading and writing | BSD-3-Clause (GDAL: MIT) |

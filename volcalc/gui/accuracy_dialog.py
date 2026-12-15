@@ -21,25 +21,68 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QMessageBox, QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from ..accuracy import (COVER_OPEN, COVER_VEGETATED, ORDERS, ROLE_CHECK, ROLE_CONTROL, AccuracySettings, CheckPoint,
+from .. import vdatum as vd
+from ..accuracy import (COVER_OPEN, COVER_VEGETATED, ORDERS, ROLE_AUTO, ROLE_CHECK, ROLE_CONTROL, AccuracySettings,
+                        CheckPoint,
                         auto_mark, default_target_size, find_target, make_points, read_points, residuals, statement,
                         statistics, summary_lines, window, write_csv)
 
 Z_UNITS = [("same", "Same as the surface", None), ("m", "Metres", 1.0), ("usft", "US survey feet", 1200 / 3937),
            ("ft", "International feet", 0.3048)]
+ELLIPSOID, SAME = vd.ELLIPSOID, vd.SAME
+POINT_VERTICAL_CHOICES, SURFACE_VERTICAL_CHOICES = vd.POINT_VERTICAL_CHOICES, vd.SURFACE_VERTICAL_CHOICES
 BACKDROPS = [("hillshade", "Hillshade"), ("intensity", "LiDAR intensity"), ("ortho", "Orthophoto")]
 COLS = ["Use", "Name", "Role", "Cover", "Δz", "Δx", "Δy", "ΔH", "Mark", "Flags"]
 
 
 # ============================================================================ import dialog
-class PointImportDialog(QDialog):
-    """Choose a point file, its column order, coordinate system and elevation units; preview the result."""
+ROLE_CHOICES = [(ROLE_AUTO, "Auto — control if the description says GCP / CONTROL"),
+                (ROLE_CHECK, "Checkpoints (independent, counted in the statistics)"),
+                (ROLE_CONTROL, "Control points / GCPs (used in processing, listed but not counted)")]
 
-    def __init__(self, surface, units, parent=None, start_dir: str = ""):
+
+def _vertical_combo(choices, current: str, editable_hint: str) -> QComboBox:
+    cb = QComboBox()
+    cb.setEditable(True)
+    cb.setInsertPolicy(QComboBox.NoInsert)
+    for k, label in choices:
+        cb.addItem(label, k)
+    cb.lineEdit().setPlaceholderText(editable_hint)
+    _set_vertical(cb, current)
+    return cb
+
+
+def _set_vertical(cb: QComboBox, key: str):
+    i = cb.findData(key or "")
+    if i >= 0:
+        cb.setCurrentIndex(i)
+    else:  # a datum typed earlier (EPSG code / WKT)
+        cb.setEditText(key)
+
+
+def _vertical_key(cb: QComboBox) -> str:
+    """The choice's key: one of the listed keys, or the typed EPSG code / WKT."""
+    text = cb.currentText().strip()
+    i = cb.findText(text)
+    if i >= 0:
+        return cb.itemData(i) or ""
+    return text
+
+
+class PointImportDialog(QDialog):
+    """Choose a point file, what the points are, their horizontal and vertical coordinate system and units,
+    and (when the datum changes) the transformation; preview the result."""
+
+    def __init__(self, surface, units, parent=None, start_dir: str = "", settings: Optional[AccuracySettings] = None,
+                 appending: bool = False):
         super().__init__(parent)
-        self.setWindowTitle("Load surveyed points")
+        self.setWindowTitle("Add surveyed points" if appending else "Load surveyed points")
         self.surface, self.units = surface, units
+        self.settings = settings or AccuracySettings()
         self.points = []
+        self.plan = None
+        self._ops_key = None
+        st = self.settings
         lay = QVBoxLayout(self)
         form = QFormLayout()
         row = QHBoxLayout()
@@ -53,31 +96,112 @@ class PointImportDialog(QDialog):
         for k, v in ORDERS.items():
             self.order.addItem(v, k)
         form.addRow("Column order", self.order)
-        self.crs = QLineEdit()
-        self.crs.setPlaceholderText("Same as the surface — or e.g. EPSG:6589")
-        self.crs.setToolTip("Coordinate system of the points if it differs from the surface's. Horizontal "
-                            "coordinates are reprojected; elevations are not changed (apart from units).")
-        form.addRow("Coordinate system", self.crs)
+        self.role = QComboBox()
+        for k, v in ROLE_CHOICES:
+            self.role.addItem(v, k)
+        form.addRow("Points are", self.role)
+        lay.addLayout(form)
+
+        g1 = QGroupBox("Coordinate system of the points")
+        f1 = QFormLayout(g1)
+        self.crs = QLineEdit(st.points_crs)
+        self.crs.setPlaceholderText("Same as the surface — or an EPSG code, e.g. 6589, or 6318 for NAD83(2011) lat/long")
+        self.crs.setToolTip("Horizontal coordinate system of the points if it differs from the surface's: an EPSG "
+                            "code, or WKT. Latitude/longitude files: a geographic system such as 6318 (NAD83(2011)) "
+                            "or 4326 (WGS 84).")
+        f1.addRow("Horizontal", self.crs)
+        self.crs_name = QLabel("")
+        self.crs_name.setStyleSheet("color:#666")
+        f1.addRow("", self.crs_name)
+        self.vcrs = _vertical_combo(POINT_VERTICAL_CHOICES, st.points_vcrs or SAME,
+                                    "or type an EPSG code of a vertical datum")
+        self.vcrs.setToolTip("Vertical datum of the points' elevations. Ellipsoidal heights are what GNSS "
+                             "receivers measure before a geoid model is applied.")
+        f1.addRow("Vertical", self.vcrs)
         self.zunit = QComboBox()
         for k, label, _f in Z_UNITS:
             self.zunit.addItem(label, k)
-        form.addRow("Elevation units", self.zunit)
-        lay.addLayout(form)
+        self.zunit.setCurrentIndex(max(0, self.zunit.findData(st.z_units or "same")))
+        f1.addRow("Elevation units", self.zunit)
+        lay.addWidget(g1)
+
+        g2 = QGroupBox("Surface")
+        f2 = QFormLayout(g2)
+        h = vd.horizontal_part(surface.crs) if surface is not None and surface.crs is not None else None
+        f2.addRow("Horizontal", QLabel(h.name if h is not None else "not set"))
+        self.surface_v_fixed = vd.vertical_part(surface.crs) if surface is not None and surface.crs is not None \
+            else None
+        if self.surface_v_fixed is not None:
+            self.svcrs = None
+            f2.addRow("Vertical", QLabel(vd.vertical_name(self.surface_v_fixed) + " (from the surface file)"))
+        else:
+            self.svcrs = _vertical_combo(SURFACE_VERTICAL_CHOICES, st.surface_vcrs,
+                                         "or type an EPSG code of a vertical datum")
+            self.svcrs.setToolTip("The surface file doesn't say which vertical datum its elevations are on. Set it to "
+                                  "convert the points' elevations onto it (needed for ellipsoidal heights).")
+            f2.addRow("Vertical", self.svcrs)
+        zname = getattr(units, "z_name", "") or "?"
+        f2.addRow("Elevation units", QLabel(zname + (" (assumed — change in Settings ▸ Advanced)"
+                                                     if getattr(units, "z_assumed", False) else "")))
+        lay.addWidget(g2)
+
+        self.g3 = QGroupBox("Vertical datum change")
+        f3 = QFormLayout(self.g3)
+        self.op = QComboBox()
+        self.op.setToolTip("How PROJ converts between the two systems. The most accurate one whose geoid model is "
+                           "installed is chosen automatically.")
+        self.op.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.op.setMinimumContentsLength(40)
+        f3.addRow("Transformation", self.op)
+        gb = QHBoxLayout()
+        self.grid_msg = QLabel("")
+        self.grid_msg.setWordWrap(True)
+        gb.addWidget(self.grid_msg, 1)
+        self.b_download = QPushButton("Download geoid model")
+        self.b_download.setToolTip("Download the grid from the PROJ data server (cdn.proj.org) into "
+                                   + vd.grid_directory())
+        self.b_download.clicked.connect(self._download)
+        self.b_addgrid = QPushButton("Add grid file…")
+        self.b_addgrid.setToolTip("Use a geoid grid you already have (GeoTIFF or GTX, e.g. us_noaa_g2018u0.tif)")
+        self.b_addgrid.clicked.connect(self._add_grid)
+        gb.addWidget(self.b_download)
+        gb.addWidget(self.b_addgrid)
+        f3.addRow(gb)
+        lay.addWidget(self.g3)
+
+        f4 = QFormLayout()
+        self.zoff = QDoubleSpinBox()
+        self.zoff.setDecimals(3)
+        self.zoff.setRange(-10000, 10000)
+        self.zoff.setValue(st.z_offset)
+        self.zoff.setSuffix(f" {zname}")
+        self.zoff.setToolTip("Added to every imported elevation after conversion, e.g. a known local offset. "
+                             "Normally 0.")
+        f4.addRow("Extra vertical offset", self.zoff)
+        lay.addLayout(f4)
+
         self.preview = QLabel("Choose a file (CSV or TXT: point, northing, easting, elevation, description).")
         self.preview.setWordWrap(True)
         self.preview.setTextFormat(Qt.RichText)
         self.preview.setMinimumHeight(90)
         lay.addWidget(self.preview)
-        for w in (self.order, self.zunit):
+        for w in (self.order, self.zunit, self.role):
             w.currentIndexChanged.connect(self._parse)
+        self.op.activated.connect(self._parse)
+        for cb in (self.vcrs, self.svcrs):
+            if cb is not None:
+                cb.activated.connect(self._parse)
+                cb.lineEdit().editingFinished.connect(self._parse)
+        self.zoff.editingFinished.connect(self._parse)
         self.crs.editingFinished.connect(self._parse)
         self.path.editingFinished.connect(self._parse)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.button(QDialogButtonBox.Ok).setText("Load")
+        bb.button(QDialogButtonBox.Ok).setText("Add" if appending else "Load")
         bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
-        self.resize(560, 300)
+        self.resize(720, 560)
+        self._update_plan()
 
     def _browse(self, start):
         p, _ = QFileDialog.getOpenFileName(self, "Surveyed points", start, "Point files (*.csv *.txt *.xyz *.pnt);;"
@@ -86,24 +210,93 @@ class PointImportDialog(QDialog):
             self.path.setText(p)
             self._parse()
 
-    def _z_factor(self) -> float:
+    def _file_z_to_m(self) -> Optional[float]:
         f = dict((k, f) for k, _l, f in Z_UNITS)[self.zunit.currentData()]
-        if f is None:
-            return 1.0
-        z_to_m = getattr(self.units, "z_to_m", 1.0) or 1.0
-        return f / z_to_m
+        return f  # None = the surface's unit
 
-    def _parse(self):
+    def _surface_v(self):
+        return self.surface_v_fixed if self.surface_v_fixed is not None else _vertical_key(self.svcrs)
+
+    def _update_plan(self) -> bool:
+        """Re-plan from the controls; fills the transformation list and grid status. False on an error."""
+        self.plan = None
+        src_v = _vertical_key(self.vcrs)
+        # units: only meaningful where the datum doesn't define them
+        self.zunit.setEnabled(src_v in (SAME, ELLIPSOID))
+        try:
+            h = self.crs.text().strip()
+            hc = vd.to_crs(h) if h else None
+            self.crs_name.setText(hc.name if hc is not None else "")
+            z_to_m = getattr(self.units, "z_to_m", 1.0) or 1.0
+            fz = self._file_z_to_m()
+            if src_v == ELLIPSOID and fz is None:
+                fz = z_to_m  # "same as the surface" units for ellipsoidal heights
+            sv = self._surface_v()
+            key = (h, src_v, str(sv))
+            keep = self.op.currentData() if self._ops_key == key else self.settings.vertical_op
+            p = vd.plan(hc, src_v, self.surface.crs if self.surface is not None else None,
+                        sv if self.surface_v_fixed is None else vd.UNKNOWN, file_z_to_m=fz, surface_z_to_m=z_to_m,
+                        operation=keep or None, z_offset=self.zoff.value())
+        except Exception as e:  # noqa: BLE001
+            self.crs_name.setText("")
+            self.g3.setVisible(False)
+            self.preview.setText(f"<span style='color:#c0392b'>{e}</span>")
+            return False
+        self.plan = p
+        full = p.mode == "full"
+        self.g3.setVisible(full)
+        if full:
+            self.op.blockSignals(True)
+            self.op.clear()
+            for o in p.operations:
+                self.op.addItem(o.label(), o.description)
+                k = self.op.count() - 1
+                self.op.model().item(k).setEnabled(o.available)
+                self.op.setItemData(k, o.label(), Qt.ToolTipRole)
+            if p.chosen >= 0:
+                self.op.setCurrentIndex(p.chosen)
+            self.op.blockSignals(False)
+            self._ops_key = key
+            miss = p.missing_grids
+            self.b_download.setVisible(bool(miss))
+            self.b_addgrid.setVisible(bool(miss))
+            if miss:
+                self.grid_msg.setText(("<span style='color:#c0392b'>" if not p.ok else "") +
+                                      f"Geoid model not installed: {', '.join(miss)}." + ("</span>" if not p.ok else ""))
+            else:
+                self.grid_msg.setText("Geoid model installed." if p.operation and p.operation.grids else "")
+        return True
+
+    def _parse(self, *_):
         self.points = []
-        p = self.path.text().strip()
-        if not p or not os.path.exists(p):
+        if not self._update_plan():
+            return
+        p = self.plan
+        msgs = []
+        if not p.ok:
+            msgs.append(f"<span style='color:#c0392b'><b>{p.error}</b></span>")
+        else:
+            if p.message:
+                msgs.append(p.message)
+            for w in p.warnings:
+                msgs.append(f"<span style='color:#c77700'>{w}</span>")
+            mism = self._unit_mismatch()
+            if mism:
+                msgs.append(f"<span style='color:#c77700'>{mism}</span>")
+        path = self.path.text().strip()
+        if not path or not os.path.exists(path):
+            self.preview.setText("<br>".join(msgs) or "Choose a file (CSV or TXT: point, northing, easting, "
+                                 "elevation, description).")
+            return
+        if not p.ok:
+            self.preview.setText("<br>".join(msgs))
             return
         try:
-            rows, used = read_points(p, self.order.currentData(), bounds=self.surface.bounds)
-            src = self.crs.text().strip() or None
-            pts = make_points(rows, src, self.surface.crs if src else None, self._z_factor())
+            bounds = self.surface.bounds if p.src_h is None else None
+            rows, used = read_points(path, self.order.currentData(), bounds=bounds)
+            pts = make_points(rows, plan=p, role=self.role.currentData())
         except Exception as e:  # noqa: BLE001
-            self.preview.setText(f"<span style='color:#c0392b'>{e}</span>")
+            self.preview.setText("<br>".join(msgs + [f"<span style='color:#c0392b'>{e}</span>"]))
             return
         xmin, ymin, xmax, ymax = self.surface.bounds
         inside = sum(xmin <= q.x <= xmax and ymin <= q.y <= ymax for q in pts)
@@ -114,17 +307,126 @@ class PointImportDialog(QDialog):
         if inside < len(pts):
             warn = (f"<br><span style='color:#c0392b'><b>{len(pts) - inside} of {len(pts)} points fall outside the "
                     "surface</b> — check the column order and coordinate system.</span>")
+        src = first.src
+        conv = ""
+        if p.mode != "none" and src.get("z") is not None and first.z is not None:
+            conv = f" (file: {src['x']:,.3f}, {src['y']:,.3f}, {src['z']:,.3f})"
+        zt = self._z_check(pts)
         self.preview.setText(
-            f"<b>{len(pts)} points</b> read (columns {order_txt}); {inside} on the surface"
-            + (f"; {n_ctrl} marked as control from their description" if n_ctrl else "") + "."
+            "<br>".join(msgs) + ("<br>" if msgs else "")
+            + f"<b>{len(pts)} points</b> read (columns {order_txt}); {inside} on the surface"
+            + (f"; {n_ctrl} control" if n_ctrl else "") + "."
             + f"<br>First: {first.name} — x {first.x:,.3f}, y {first.y:,.3f}, z "
-            + (f"{first.z:,.3f}" if first.z is not None else "(none)") + warn)
+            + (f"{first.z:,.3f}" if first.z is not None else "(none)") + conv + zt + warn)
         self.points = pts
+
+    def _unit_mismatch(self) -> str:
+        """Surface datum unit differs from the unit the surface's elevations are treated as."""
+        sv = self.surface_v_fixed if self.surface_v_fixed is not None else None
+        if sv is None:
+            try:
+                sv = vd.vertical_spec(self._surface_v())
+            except Exception:  # noqa: BLE001
+                return ""
+        f = vd.vertical_to_m(sv) if sv not in (vd.UNKNOWN, None) else None
+        z_to_m = getattr(self.units, "z_to_m", None)
+        if f and z_to_m and abs(f - z_to_m) > 1e-9 * f:
+            return (f"The surface's vertical datum is in {sv.axis_info[0].unit_name if sv != ELLIPSOID else 'metres'}"
+                    f" but its elevations are treated as {getattr(self.units, 'z_name', '?')} — check Settings ▸ "
+                    "Advanced, or the datum.")
+        return ""
+
+    def _z_check(self, pts) -> str:
+        """Typical surface-minus-point difference: a sign of a wrong datum when it is large."""
+        if self.surface is None:
+            return ""
+        zs = np.array([q.z for q in pts if q.z is not None], float)
+        if not len(zs):
+            return ""
+        xs = np.array([q.x for q in pts if q.z is not None])
+        ys = np.array([q.y for q in pts if q.z is not None])
+        try:
+            sz = self.surface.sample_fast(xs, ys)
+        except Exception:  # noqa: BLE001
+            return ""
+        d = sz - zs
+        d = d[np.isfinite(d)]
+        if not len(d):
+            return ""
+        med = float(np.median(d))
+        z_to_m = getattr(self.units, "z_to_m", 1.0) or 1.0
+        txt = f"<br>Median surface − point: {med:+,.3f} {getattr(self.units, 'z_name', '')}"
+        if abs(med) * z_to_m > 2.0:
+            txt += (" <span style='color:#c0392b'><b>— large: check the vertical datums and units</b> (a geoid "
+                    "height is typically 10–50 m).</span>")
+        return txt
+
+    def _download(self):
+        import threading
+        import time
+
+        from PySide6.QtWidgets import QProgressDialog
+
+        if self.plan is None:
+            return
+        prog = QProgressDialog("Downloading the geoid model from cdn.proj.org…", None, 0, 0, self)
+        prog.setWindowTitle("Geoid model")
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.show()
+        out = {}
+
+        def work():
+            try:
+                out["got"] = vd.download_grids(self.plan)
+            except Exception as e:  # noqa: BLE001
+                out["err"] = e
+
+        th = threading.Thread(target=work, daemon=True)
+        th.start()
+        while th.is_alive():
+            QApplication.processEvents()
+            time.sleep(0.05)
+        prog.close()
+        vd.refresh_grids()
+        if "err" in out:
+            QMessageBox.warning(self, "Geoid model", f"The download failed: {out['err']}\n\nWithout internet "
+                                "access, download the file on another computer from https://cdn.proj.org and "
+                                "use “Add grid file…”.")
+        self._parse()
+
+    def _add_grid(self):
+        miss = self.plan.missing_grids if self.plan else []
+        p, _ = QFileDialog.getOpenFileName(self, "Geoid grid file" + (f" ({', '.join(miss)})" if miss else ""), "",
+                                           "Grids (*.tif *.tiff *.gtx *.gsb);;All files (*)")
+        if not p:
+            return
+        try:
+            vd.add_grid_file(p)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Geoid model", f"Couldn't copy the grid: {e}")
+            return
+        self._parse()
+        if self.plan is not None and self.plan.missing_grids:
+            QMessageBox.information(self, "Geoid model", "The grid was added, but PROJ still needs "
+                                    f"{', '.join(self.plan.missing_grids)}. The file name has to match.")
+
+    def store_settings(self, st: AccuracySettings):
+        """Remember the choices for the next import (and the conversion used for these points)."""
+        st.points_crs = self.crs.text().strip()
+        st.points_vcrs = _vertical_key(self.vcrs) or SAME
+        if self.svcrs is not None:
+            st.surface_vcrs = _vertical_key(self.svcrs)
+        st.z_units = self.zunit.currentData()
+        st.vertical_op = (self.op.currentData() or "") if self.plan is not None and self.plan.mode == "full" else ""
+        st.z_offset = self.zoff.value()
+        st.datum_note = self.plan.describe() if self.plan is not None else ""
 
     def _ok(self):
         self._parse()
         if not self.points:
-            QMessageBox.warning(self, "Load points", "No points to load.")
+            QMessageBox.warning(self, "Load points", self.plan.error if self.plan is not None and not self.plan.ok
+                                else "No points to load.")
             return
         self.accept()
 
@@ -198,6 +500,8 @@ class AccuracyDialog(QDialog):
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         b_load = QPushButton("Load points…")
+        b_load.setToolTip("Load a file of surveyed checkpoints / GCPs, or add another file's points to these. Set "
+                          "the points' horizontal and vertical coordinate system there.")
         b_load.clicked.connect(self.load_points)
         top.addWidget(b_load)
         top.addWidget(QLabel("Backdrop:"))
@@ -350,16 +654,48 @@ class AccuracyDialog(QDialog):
         if self.surface is None:
             QMessageBox.information(self, "Load points", "This site has no surface loaded.")
             return
-        if self.points and QMessageBox.question(self, "Load points", "Replace the current points (and their "
-                                                "marks)?") != QMessageBox.Yes:
-            return
-        dlg = PointImportDialog(self.surface, self.main.units, self, self.main._last_dir())
+        append = False
+        if self.points:
+            box = QMessageBox(QMessageBox.Question, "Load points",
+                              f"This site already has {len(self.points)} points. Add the new file's points to them "
+                              "(e.g. GCPs to checkpoints), or replace them (and their marks)?", parent=self)
+            b_add = box.addButton("Add to them", QMessageBox.AcceptRole)
+            b_rep = box.addButton("Replace", QMessageBox.DestructiveRole)
+            box.addButton(QMessageBox.Cancel)
+            box.exec()
+            if box.clickedButton() not in (b_add, b_rep):
+                return
+            append = box.clickedButton() is b_add
+        dlg = PointImportDialog(self.surface, self.main.units, self, self.main._last_dir(), settings=self.settings,
+                                appending=append)
         if dlg.exec() != QDialog.Accepted:
             return
-        self.points = dlg.points
-        self.current = 0
+        note_before = self.settings.datum_note
+        dlg.store_settings(self.settings)
+        self.add_points(dlg.points, append, note_before)
+
+    def add_points(self, new: list, append: bool, note_before: str = ""):
+        """Replace the points, or add `new` to them (names kept unique, the conversion notes combined)."""
+        if append:
+            names = {p.name for p in self.points}
+            for p in new:
+                base, k = p.name, 2
+                while p.name in names:
+                    p.name = f"{base} ({k})"
+                    k += 1
+                names.add(p.name)
+            if note_before and note_before != self.settings.datum_note:
+                self.settings.datum_note = "; ".join(x for x in (note_before, self.settings.datum_note) if x)
+            first = len(self.points)
+            self.points = self.points + list(new)
+            self.current = first
+        else:
+            self.points = list(new)
+            self.current = 0
         self.store()
         self.recompute()
+        if append and self.points:
+            self.table.selectRow(self.current)
 
     def load_ortho(self):
         p, _ = QFileDialog.getOpenFileName(self, "Orthophoto", self.main._last_dir(), "GeoTIFF (*.tif *.tiff);;"
@@ -395,7 +731,7 @@ class AccuracyDialog(QDialog):
         p, _ = QFileDialog.getSaveFileName(self, "Export accuracy CSV",
                                            os.path.join(self.main._last_dir(), f"{base}_accuracy.csv"), "CSV (*.csv)")
         if p:
-            write_csv(p, self.points, self.res, self.stats, self._unit(), self._to_cm())
+            write_csv(p, self.points, self.res, self.stats, self._unit(), self._to_cm(), note=self.settings.datum_note)
 
     # ------------------------------------------------------------------ computing
     def recompute(self):
@@ -488,6 +824,8 @@ class AccuracyDialog(QDialog):
                                       "processing as “Control”: only independent checkpoints count.")
             return
         lines = summary_lines(self.stats, self._unit(), self._to_cm())
+        if self.settings.datum_note:
+            lines.append(self.settings.datum_note + ".")
         st = self._statement()
         n_unmarked = sum(p.obs_x is None for p in self.points if p.use and p.role == ROLE_CHECK)
         if n_unmarked:

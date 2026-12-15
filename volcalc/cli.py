@@ -12,6 +12,7 @@ import os
 import sys
 
 from .base import BaseMethod
+from .exclusions import apply_exclusions, read_areas
 from .io_vector import read_polygons, write_results_csv, write_results_geojson
 from .surface import GRID_STATISTICS, load_surface
 from .volume import VolumeSettings, compute_volume, write_dz_geotiff
@@ -64,9 +65,21 @@ def build_parser():
     ac.add_argument("points", help="Surveyed points: CSV/TXT with point, northing, easting, elevation, description")
     ac.add_argument("--order", default="auto", choices=["auto", "pnezd", "penzd"],
                     help="Column order without a header (default: auto — whichever order fits the surface)")
-    ac.add_argument("--points-crs", help="Coordinate system of the points if not the surface's (e.g. EPSG:6589)")
+    ac.add_argument("--gcps", help="Another point file whose points are all control (GCPs: listed, not counted); "
+                    "same columns and coordinate systems as POINTS")
+    ac.add_argument("--points-crs", help="Horizontal coordinate system of the points if not the surface's (e.g. "
+                    "EPSG:6589, or EPSG:6318 for NAD83(2011) latitude/longitude)")
+    ac.add_argument("--points-vcrs", default="same",
+                    help="Vertical datum of the points' elevations: 'same' (as the surface; default), 'ellipsoid' "
+                    "(GNSS ellipsoidal heights) or an EPSG code, e.g. EPSG:5703 (NAVD88 m), EPSG:6360 (NAVD88 US ft)")
+    ac.add_argument("--surface-vcrs", default="",
+                    help="Vertical datum of the surface when its file doesn't say ('ellipsoid' or an EPSG code)")
     ac.add_argument("--z-units", choices=["m", "usft", "ft"], help="Elevation units of the points if not the "
-                    "surface's")
+                    "surface's (used when the vertical datum doesn't define them)")
+    ac.add_argument("--z-offset", type=float, default=0.0, help="Added to every point elevation after conversion "
+                    "(surface units)")
+    ac.add_argument("--download-geoid", action="store_true",
+                    help="Download a missing geoid model grid from cdn.proj.org (needs internet)")
     ac.add_argument("--control", help="Comma list of point names used as control in processing (not counted)")
     ac.add_argument("--vegetated", help="Comma list of point names in vegetation (reported as VVA)")
     ac.add_argument("--horizontal", choices=["none", "intensity", "ortho"], default="none",
@@ -91,6 +104,24 @@ def build_parser():
     ac.add_argument("--out-pdf", help="PDF accuracy report")
     ac.add_argument("-q", "--quiet", action="store_true")
 
+    ct = sub.add_parser("contours", help="Contour lines of a surface (DXF, GeoPackage, Shapefile, GeoJSON)")
+    ct.add_argument("surface", help="LAS/LAZ point cloud, GeoTIFF DEM or VolCalc project (.vcproj)")
+    ct.add_argument("out", help="Output file: .dxf, .gpkg, .shp or .geojson")
+    ct.add_argument("--site", help="Project site (default: the first)")
+    ct.add_argument("--interval", type=float, default=0.0, help="Contour interval in vertical units (default: auto)")
+    ct.add_argument("--index", type=int, default=5, help="Every Nth contour is an index contour (default 5; 0 = none)")
+    ct.add_argument("--base", type=float, default=0.0, help="Contours at base + k × interval (default 0)")
+    ct.add_argument("--smoothing", default="light", choices=["none", "light", "medium", "strong"])
+    ct.add_argument("--clip", metavar="FILE", help="Only inside these polygons (e.g. the site boundary)")
+    ct.add_argument("--exclude", metavar="FILE", help="Exclusion areas to interpolate across first")
+    ct.add_argument("--no-labels", action="store_true", help="DXF: no elevation labels")
+    pk = ct.add_argument_group("point cloud gridding")
+    pk.add_argument("--res", type=float)
+    pk.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
+    pk.add_argument("--exclude-classes", default="7,18")
+    pk.add_argument("--include-classes")
+    ct.add_argument("-q", "--quiet", action="store_true")
+
     c = sub.add_parser("compute", help="Compute volumes")
     c.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
     c.add_argument("--polygons", required=True, help="GeoJSON / Shapefile / GeoPackage / CSV (x,y[,z][,name])")
@@ -105,6 +136,8 @@ def build_parser():
     c.add_argument("--sigma-z", type=float, help="Vertical accuracy (1σ) for uncertainty estimate")
     c.add_argument("--z-unit", choices=["m", "ft", "usft"], help="Override vertical unit")
     c.add_argument("--no-fill", action="store_true", help="Do not interpolate data voids inside polygons")
+    c.add_argument("--exclude", metavar="FILE", help="Exclusion areas (polygons: vehicles, equipment): the surface "
+                   "inside them is interpolated from the ground around them")
     pc = c.add_argument_group("point cloud gridding")
     pc.add_argument("--res", type=float, help="Grid cell size (default: from point density)")
     pc.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
@@ -131,6 +164,8 @@ def run_compute(a) -> list:
                         include_classes=_int_list(a.include_classes), progress=prog)
     if not a.quiet:
         print(file=sys.stderr)
+    if getattr(a, "exclude", None):
+        surf = _with_exclusions(a, surf, read_areas(a.exclude, crs=surf.crs))
     settings = VolumeSettings(base=a.base, custom_z=a.custom_z, perimeter_sampling=a.perimeter,
                               densify_spacing=a.densify, vertex_z_source=a.vertex_z,
                               vertex_z_radius=a.vertex_radius, fill_voids=not a.no_fill,
@@ -138,6 +173,60 @@ def run_compute(a) -> list:
     polys = read_polygons(a.polygons, target_crs=surf.crs)
     jobs = [(name, poly, settings) for name, poly, _props in polys]
     return _compute_and_write(a, surf, a.surface, jobs)
+
+
+def _with_exclusions(a, surf, areas):
+    areas = [x for x in areas if x.enabled]
+    if not areas:
+        return surf
+    if not a.quiet:
+        print(f"Excluding {len(areas)} area(s): surface interpolated across them", file=sys.stderr)
+    return apply_exclusions(surf, areas)
+
+
+def run_contours(a) -> dict:
+    from shapely.ops import unary_union
+
+    from .contours import ContourSettings, export_contours, generate
+    from .units import units_from_crs
+
+    def prog(msg, frac):
+        if not a.quiet:
+            print(f"\r[{frac * 100:5.1f}%] {msg:<60}", end="", file=sys.stderr, flush=True)
+
+    areas = []
+    if a.surface.lower().endswith(".vcproj"):
+        from .project import load_project
+
+        proj = load_project(a.surface)
+        try:
+            st = proj.site(a.site) if a.site else proj.sites[0]
+        except KeyError as e:
+            raise SystemExit(str(e.args[0]))
+        a.surface_override = None
+        a.no_cache = False
+        surf, _path = _site_surface(a, a.surface, st)
+        areas = list(st.exclusions)
+    else:
+        surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
+                            exclude_classes=_int_list(a.exclude_classes) or (),
+                            include_classes=_int_list(a.include_classes), progress=prog)
+        if not a.quiet:
+            print(file=sys.stderr)
+    if a.exclude:
+        areas += read_areas(a.exclude, crs=surf.crs)
+    surf = _with_exclusions(a, surf, areas)
+    clip = None
+    if a.clip:
+        clip = unary_union([p for _n, p, _pr in read_polygons(a.clip, target_crs=surf.crs)])
+    settings = ContourSettings(interval=a.interval, index_every=a.index, base=a.base, smoothing=a.smoothing)
+    lines, interval = generate(surf, settings, clip=clip)
+    u = units_from_crs(surf.crs)
+    info = export_contours(a.out, lines, interval, surf.crs, labels=not a.no_labels, z_unit=u.z_name)
+    if not a.quiet:
+        print(f"Wrote {a.out}: {len(lines):,} lines at {interval:g} {u.z_name} "
+              f"(index every {a.index})" if a.index else f"Wrote {a.out}: {len(lines):,} lines at {interval:g}")
+    return info
 
 
 def _safe(name: str) -> str:
@@ -291,6 +380,7 @@ def run_report(a) -> list:
         if a._multi:
             print(f"== {st.name} ==")
         surf, path = _site_surface(a, a.project, st, override=a.surface)
+        surf = _with_exclusions(a, surf, st.exclusions)
         results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes])
         groups.append((st, surf, path, results))
     if not groups:
@@ -377,11 +467,39 @@ def run_accuracy(a) -> dict:
     if not a.quiet:
         print(file=sys.stderr)
     u = units_from_crs(surf.crs)
-    zf = 1.0
-    if a.z_units:
-        zf = {"m": 1.0, "usft": 1200 / 3937, "ft": 0.3048}[a.z_units] / (u.z_to_m or 1.0)
-    rows, order = read_points(a.points, a.order, bounds=surf.bounds)
-    pts = make_points(rows, a.points_crs, surf.crs if a.points_crs else None, zf)
+    from . import vdatum as vd
+
+    fz = vd.Z_UNIT_TO_M[a.z_units] if a.z_units else None
+    if a.points_vcrs == vd.ELLIPSOID and fz is None:
+        fz = u.z_to_m or 1.0
+
+    def make_plan():
+        return vd.plan(a.points_crs or None, a.points_vcrs or vd.SAME, surf.crs, a.surface_vcrs or vd.UNKNOWN,
+                       file_z_to_m=fz, surface_z_to_m=u.z_to_m or 1.0, z_offset=a.z_offset)
+
+    pl = make_plan()
+    if not pl.ok and pl.missing_grids and a.download_geoid:
+        print(f"Downloading {', '.join(pl.missing_grids)} into {vd.grid_directory()} …", file=sys.stderr)
+        vd.download_grids(pl)
+        pl = make_plan()
+    if not pl.ok:
+        raise SystemExit(pl.error + (" Add --download-geoid, or put the grid in " + vd.grid_directory() + "."
+                                     if pl.missing_grids else ""))
+    for wmsg in pl.warnings:
+        print("Note: " + wmsg, file=sys.stderr)
+    bounds = surf.bounds if not a.points_crs else None
+    rows, order = read_points(a.points, a.order, bounds=bounds)
+    pts = make_points(rows, plan=pl)
+    if a.gcps:
+        rows2, _o = read_points(a.gcps, a.order, bounds=bounds)
+        names = {p.name for p in pts}
+        for p in make_points(rows2, plan=pl, role=ROLE_CONTROL):
+            base, k = p.name, 2
+            while p.name in names:
+                p.name = f"{base} ({k})"
+                k += 1
+            names.add(p.name)
+            pts.append(p)
     ctrl = {n.strip() for n in (a.control or "").split(",") if n.strip()}
     veg = {n.strip() for n in (a.vegetated or "").split(",") if n.strip()}
     for p in pts:
@@ -390,7 +508,9 @@ def run_accuracy(a) -> dict:
         if p.name in veg:
             p.cover = COVER_VEGETATED
     st = AccuracySettings(a.survey_rmse_h, a.survey_rmse_v, a.target_h, a.target_v, a.legacy_95,
-                          a.target_size or 0.0, a.target)
+                          a.target_size or 0.0, a.target, points_crs=a.points_crs or "",
+                          points_vcrs=a.points_vcrs or "same", surface_vcrs=a.surface_vcrs or "",
+                          z_units=a.z_units or "same", z_offset=a.z_offset, datum_note=pl.describe())
     if a.horizontal != "none":
         image = tr = None
         if a.horizontal == "ortho":
@@ -405,11 +525,13 @@ def run_accuracy(a) -> dict:
     to_cm = u.xy_to_m * 100 if u.xy_to_m == u.xy_to_m else None
     stats = statistics(pts, res, st, fmt=(lambda x: f"{x * to_cm:.1f} cm") if to_cm else None)
     lines = summary_lines(stats, u.xy_name, to_cm)
+    if st.datum_note:
+        lines.append(st.datum_note + ".")
     print("\n".join(lines))
     stmt = statement(stats, to_cm or 100.0, st)
     print("\n" + stmt)
     if a.out_csv:
-        write_csv(a.out_csv, pts, res, stats, u.xy_name, to_cm)
+        write_csv(a.out_csv, pts, res, stats, u.xy_name, to_cm, note=st.datum_note)
     if a.out_json:
         with open(a.out_json, "w") as f:
             json.dump({"surface": a.surface, "points": a.points, "columns": order, "settings": vars(st),
@@ -449,6 +571,8 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.cmd == "compute":
         run_compute(a)
+    elif a.cmd == "contours":
+        run_contours(a)
     elif a.cmd == "accuracy":
         run_accuracy(a)
     elif a.cmd == "report":

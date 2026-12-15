@@ -71,8 +71,14 @@ def save_surface_cache(path: str, surface: Surface, fp: Optional[dict]) -> int:
         arrays["disp_origin"] = origin
         arrays["disp_xyz"] = (surface.display_xyz - origin).astype(np.float32)
         arrays["disp_rgb"] = np.asarray(surface.display_rgb, dtype=np.uint8)
+        if surface.display_intensity is not None:
+            arrays["disp_int"] = np.asarray(surface.display_intensity, dtype=np.float32)
+        if surface.display_class is not None:
+            arrays["disp_cls"] = np.asarray(surface.display_class, dtype=np.uint8)
     if surface.intensity is not None:
         arrays["intensity"] = np.asarray(surface.intensity, dtype=np.float32)
+    if getattr(surface, "rgb", None) is not None:
+        arrays["rgb"] = np.asarray(surface.rgb, dtype=np.uint8)
     if surface.filled_mask is not None:
         arrays["filled_mask"] = np.packbits(np.asarray(surface.filled_mask, bool), axis=None)
     d = os.path.dirname(os.path.abspath(path))
@@ -109,14 +115,18 @@ def load_surface_cache(path: str) -> Surface:
         if "disp_xyz" in npz:
             disp_xyz = npz["disp_xyz"].astype(np.float64) + npz["disp_origin"]
             disp_rgb = npz["disp_rgb"]
+        disp_int = npz["disp_int"] if "disp_int" in npz else None  # caches from 0.6+
+        disp_cls = npz["disp_cls"] if "disp_cls" in npz else None
         intensity = npz["intensity"].astype(np.float32) if "intensity" in npz else None  # caches from 0.5+
+        rgb = npz["rgb"] if "rgb" in npz else None  # caches from 0.7+
         filled_mask = None
         if "filled_mask" in npz:
             filled_mask = np.unpackbits(npz["filled_mask"], count=z.size).reshape(z.shape).astype(bool)
     crs = CRS.from_wkt(meta["crs_wkt"]) if meta.get("crs_wkt") else None
     surf = Surface(z, Affine(a, b, c, d, e, f), crs, source=meta.get("source", ""), kind=meta.get("kind", "dem"),
                    display_xyz=disp_xyz, display_rgb=disp_rgb, info=meta.get("info") or {},
-                   intensity=intensity, filled_mask=filled_mask)
+                   intensity=intensity, filled_mask=filled_mask, display_intensity=disp_int,
+                   display_class=disp_cls, rgb=rgb)
     surf.info["from_cache"] = os.path.basename(path)
     return surf
 

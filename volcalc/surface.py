@@ -34,7 +34,10 @@ class Surface:
     display_rgb: Optional[np.ndarray] = None  # uint8 (N, 3)
     info: dict = field(default_factory=dict)
     intensity: Optional[np.ndarray] = None  # point clouds: mean LiDAR intensity per cell (NaN = no points)
+    display_intensity: Optional[np.ndarray] = None  # per display point (float32), for 3D colouring
+    display_class: Optional[np.ndarray] = None  # per display point (uint8 ASPRS class)
     filled_mask: Optional[np.ndarray] = None  # True where the elevation was interpolated across a gap
+    rgb: Optional[np.ndarray] = None  # point clouds with colour: mean RGB per cell, uint8 (rows, cols, 4); alpha 0 = no points
 
     def __post_init__(self):
         t = self.transform
@@ -46,6 +49,8 @@ class Surface:
                 self.intensity = self.intensity[::-1].copy()
             if self.filled_mask is not None:
                 self.filled_mask = self.filled_mask[::-1].copy()
+            if self.rgb is not None:
+                self.rgb = self.rgb[::-1].copy()
             rows = self.z.shape[0]
             self.transform = Affine(t.a, 0, t.c, 0, -t.e, t.f + t.e * rows)
 
@@ -434,7 +439,12 @@ def load_point_cloud(
         has_int = "intensity" in set(hdr.point_format.dimension_names)
         isum = np.zeros(rows * cols) if has_int else None
         icnt = np.zeros(rows * cols, dtype=np.int64) if has_int else None
-        disp_xyz, disp_rgb = [], []
+        disp_xyz, disp_rgb, disp_int, disp_cls = [], [], [], []
+        names = set(hdr.point_format.dimension_names)
+        rgb_real = {"red", "green", "blue"} <= names
+        csum = np.zeros((3, rows * cols)) if rgb_real else None  # colour image (2D map symbology)
+        ccnt = np.zeros(rows * cols, dtype=np.int64) if rgb_real else None
+        cmax = 0.0
         class_counts: dict[int, int] = {}
         p_disp = min(1.0, max_display_points / max(n_total, 1))
         rng = np.random.default_rng(0)
@@ -458,6 +468,13 @@ def load_point_cloud(
             if has_int:  # intensity image (used to find survey targets)
                 isum += np.bincount(idx, weights=np.asarray(chunk.intensity, float)[m], minlength=rows * cols)
                 icnt += np.bincount(idx, minlength=rows * cols)
+            if rgb_real:
+                for k, ch in enumerate((chunk.red, chunk.green, chunk.blue)):
+                    v = np.asarray(ch, float)[m]
+                    if v.size:
+                        cmax = max(cmax, float(v.max()))
+                    csum[k] += np.bincount(idx, weights=v, minlength=rows * cols)
+                ccnt += np.bincount(idx, minlength=rows * cols)
             if need_all:
                 keep_xyz.append(np.column_stack([x, y, z]))
             else:
@@ -470,6 +487,9 @@ def load_point_cloud(
             if sel.any():
                 disp_xyz.append(np.column_stack([x[sel], y[sel], z[sel]]))
                 disp_rgb.append(_point_colors(chunk, m, sel))
+                if has_int:
+                    disp_int.append(np.asarray(chunk.intensity, np.float32)[m][sel])
+                disp_cls.append(np.asarray(chunk.classification, np.uint8)[m][sel])
             done += len(m)
             if progress:
                 progress(f"Reading points {done:,}/{n_total:,}", 0.8 * done / max(n_total, 1))
@@ -536,11 +556,24 @@ def load_point_cloud(
         with np.errstate(invalid="ignore", divide="ignore"):
             intensity = np.where(icnt > 0, isum / np.maximum(icnt, 1), np.nan).reshape(rows, cols).astype(np.float32)
 
+    rgb_grid = None
+    if rgb_real and cmax > 0 and ccnt.any():
+        scale = 1 / 256.0 if cmax > 255 else 1.0  # 16-bit colour (LAS spec) or 8-bit stored as-is
+        rgb_grid = np.zeros((rows * cols, 4), np.uint8)
+        has_c = ccnt > 0
+        for k in range(3):
+            rgb_grid[has_c, k] = np.clip(csum[k][has_c] / ccnt[has_c] * scale, 0, 255).astype(np.uint8)
+        rgb_grid[has_c, 3] = 255
+        rgb_grid = rgb_grid.reshape(rows, cols, 4)
+        del csum
+
     transform = Affine(res, 0, x0, 0, -res, ytop)
     surf = Surface(z_grid, transform, crs, source=path, kind="pointcloud", intensity=intensity,
-                   filled_mask=filled_mask)
+                   filled_mask=filled_mask, rgb=rgb_grid)
     surf.display_xyz = np.vstack(disp_xyz) if disp_xyz else None
     surf.display_rgb = np.vstack(disp_rgb) if disp_rgb else None
+    surf.display_intensity = np.concatenate(disp_int) if disp_int else None
+    surf.display_class = np.concatenate(disp_cls) if disp_cls else None
     surf.info = {
         "points_total": n_total,
         "points_used": n_used,
@@ -551,6 +584,8 @@ def load_point_cloud(
         "statistic": statistic,
         "filled_cells": filled,
         "valid_cells": int(np.isfinite(z_grid).sum()),
+        "display_rgb_source": ("rgb" if rgb_real and surf.display_rgb is not None and surf.display_rgb.any()
+                               else "intensity" if has_int else "none"),
     }
     if progress:
         progress("Point cloud gridded", 1.0)
@@ -573,3 +608,20 @@ def _point_colors(chunk, mask, sel) -> np.ndarray:
             return np.repeat(g[:, None], 3, axis=1).astype(np.uint8)
     n = int(sel.sum())
     return np.full((n, 3), 160, np.uint8)
+
+
+def hillshade_rgb(z: np.ndarray, transform, colour: bool = False) -> np.ndarray:
+    """RGB (0-1) hillshade of a grid, as drawn on the 2D map: grey, or tinted by elevation (colour=True).
+    NaN cells are filled with the minimum; mask them yourself."""
+    from matplotlib.colors import LightSource
+
+    valid = np.isfinite(z)
+    zf = np.where(valid, z, np.nanmin(z) if valid.any() else 0)
+    ls = LightSource(azdeg=315, altdeg=45)
+    if colour:
+        import matplotlib
+
+        return ls.shade(zf, cmap=matplotlib.colormaps["gist_earth"], blend_mode="soft", vert_exag=1.0,
+                        dx=abs(transform.a), dy=abs(transform.e))[..., :3]
+    hs = ls.hillshade(zf, vert_exag=1.0, dx=abs(transform.a), dy=abs(transform.e))
+    return np.repeat((0.15 + 0.75 * hs)[..., None], 3, axis=2)

@@ -18,6 +18,7 @@ from matplotlib.figure import Figure
 
 from . import __version__
 from .display import DisplaySettings
+from .labels import Label, artist_box, place_labels
 from .units import VOLUME_UNITS
 
 ProgressFn = Optional[Callable[[str, float], None]]
@@ -36,6 +37,7 @@ class ReportMeta:
     include_volume_pages: bool = True
     include_3d: bool = True
     include_accuracy: bool = True  # accuracy assessment section, when the site has surveyed checkpoints
+    contours: Optional[dict] = None  # ContourSettings (as a dict) to draw contours on the maps; None = no contours
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -71,9 +73,64 @@ def _cutfill_cmap(base_color, terrain_color):
     return LinearSegmentedColormap.from_list("cutfill", [to_rgb(base_color), (1, 1, 1), to_rgb(terrain_color)])
 
 
+def _bar_box(ax, bx, by, length, pad=4.0):
+    """Display box of the scale bar (a thick line from (bx, by) to (bx + length, by))."""
+    (x0, y0), (x1, y1) = ax.transData.transform([(bx, by), (bx + length, by)])
+    return (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)
+
+
+def _draw_exclusions(ax, geom, zorder=8):
+    """Exclusion areas: red outline with diagonal hatching."""
+    from matplotlib.patches import PathPatch
+    from matplotlib.path import Path as MPath
+
+    if geom is None or geom.is_empty:
+        return []
+    out = []
+    for poly in getattr(geom, "geoms", [geom]):
+        if poly.geom_type != "Polygon":
+            continue
+        rings = [np.asarray(poly.exterior.coords)[:, :2]] + [np.asarray(r.coords)[:, :2] for r in poly.interiors]
+        verts = np.concatenate(rings)
+        codes = np.concatenate([[MPath.MOVETO] + [MPath.LINETO] * (len(r) - 2) + [MPath.CLOSEPOLY] for r in rings])
+        out.append(ax.add_patch(PathPatch(MPath(verts, codes), facecolor=(0.65, 0.25, 0.95, 0.22),
+                                          edgecolor="#b44dff", hatch="////", lw=1.4, zorder=zorder)))
+    return out
+
+
+def _draw_contours(ax, lines, interval, labels=True, zorder=4, light_bg=True, label_spacing=None):
+    """Contour lines (thin minor, thicker index) with elevation labels on the index contours."""
+    from matplotlib.collections import LineCollection
+    import matplotlib.patheffects as pe
+
+    from .contours import label_points, level_text
+
+    minor = [ln.xy for ln in lines if not ln.index]
+    major = [ln.xy for ln in lines if ln.index]
+    c_minor, c_major = ("#8a6a3a", "#5a3d16") if light_bg else ("#c8a165", "#ffd27a")
+    arts = []
+    if minor:
+        arts.append(ax.add_collection(LineCollection(minor, colors=c_minor, linewidths=0.45, alpha=0.85,
+                                                     zorder=zorder)))
+    if major:
+        arts.append(ax.add_collection(LineCollection(major, colors=c_major, linewidths=1.0, zorder=zorder)))
+    if labels and major:
+        x0, x1 = ax.get_xlim()
+        spacing = label_spacing or abs(x1 - x0) / 4
+        halo = [pe.withStroke(linewidth=2.2, foreground="white" if light_bg else "#20242a")]
+        for x, y, ang, level in label_points(lines, spacing, max_labels=300):
+            if not (min(x0, x1) <= x <= max(x0, x1)):
+                continue
+            arts.append(ax.text(x, y, level_text(level, interval), fontsize=5.5, color=c_major, rotation=ang,
+                                rotation_mode="anchor", ha="center", va="center", zorder=zorder + 0.5,
+                                path_effects=halo, clip_on=True))
+    return arts
+
+
 def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str] = ("yd3",),
-               size=(7.0, 4.4), dpi=200):
-    """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar."""
+               size=(7.0, 4.4), dpi=200, contours=None):
+    """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar.
+    contours: optional (lines, interval) drawn under the volumes; exclusion areas of the surface are hatched."""
     units = list(units)
     fig = Figure(figsize=size, dpi=dpi, facecolor="white")
     FigureCanvasAgg(fig)
@@ -94,7 +151,13 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
                   interpolation="bilinear", zorder=0)
     except ValueError:
         pass
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    if contours is not None and contours[0]:
+        _draw_contours(ax, contours[0], contours[1], labels=True, zorder=4, light_bg=True)
+    _draw_exclusions(ax, getattr(surface, "exclusion_geom", None), zorder=8)
     mappable = None
+    labels = []
     for v in vols:
         r, d = v.result, v.display
         if r is None:
@@ -119,8 +182,8 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
             c = v.polygon.representative_point()
             net = (f"{r.net_conv[units[0]]:,.0f} {VOLUME_UNITS[units[0]][0]}" if units
                    else f"{r.net:,.0f} {r.units['volume_label']}")
-            ax.text(c.x, c.y, f"{v.name}\n{net}", ha="center", va="center", fontsize=7, color="white", zorder=12,
-                    bbox=dict(boxstyle="round,pad=0.25", fc="#000000b0", ec="none"))
+            labels.append(Label(c.x, c.y, f"{v.name}\n{net}", mode="center", color="white",
+                                box=dict(boxstyle="round,pad=0.25", fc="#000000b0", ec="none")))
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
     ax.set_aspect("equal", adjustable="box")
@@ -130,16 +193,20 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
     bx, by = x0 + (x1 - x0) * 0.04, y0 + (y1 - y0) * 0.06
     ax.plot([bx, bx + L], [by, by], color="black", lw=4, solid_capstyle="butt", zorder=20)
     ax.plot([bx, bx + L / 2], [by, by], color="white", lw=2.4, solid_capstyle="butt", zorder=21)
-    ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {unit}", ha="center", va="bottom", fontsize=7, zorder=22,
-            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
+    sb_text = ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {unit}", ha="center", va="bottom", fontsize=7,
+                      zorder=22, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
     nx, ny = x1 - (x1 - x0) * 0.05, y1 - (y1 - y0) * 0.16
-    ax.annotate("N", xy=(nx, y1 - (y1 - y0) * 0.05), xytext=(nx, ny), ha="center", va="top", fontsize=9,
-                fontweight="bold", zorder=22, arrowprops=dict(arrowstyle="-|>", lw=1.6, color="black"))
+    north = ax.annotate("N", xy=(nx, y1 - (y1 - y0) * 0.05), xytext=(nx, ny), ha="center", va="top", fontsize=9,
+                        fontweight="bold", zorder=22, arrowprops=dict(arrowstyle="-|>", lw=1.6, color="black"))
     if mappable is not None:
         cax = fig.add_axes([0.80, 0.08, 0.025, 0.4])
         cb = fig.colorbar(mappable, cax=cax)
         cb.ax.tick_params(labelsize=6)
         cb.set_label(f"terrain − base ({focus.result.units['z']})\ncut (+) / fill (−)", fontsize=6.5)
+    if labels:  # volume names: kept apart, inside the map, clear of the scale bar and north arrow
+        fig.canvas.draw()
+        place_labels(ax, labels, fontsize=7, min_fontsize=5,
+                     obstacles=[artist_box(sb_text), _bar_box(ax, bx, by, L), artist_box(north, pad=4)])
     fig.savefig(path, dpi=dpi, facecolor="white")
 
 
@@ -251,6 +318,8 @@ def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=20
     vmax = float(np.nanmax(np.abs(dz))) * z_cm if np.isfinite(dz).any() else 1.0
     vmax = max(vmax, 1e-6)
     sc = None
+    labels = []
+    arrow_tips = []
     for p, r, d in zip(points, res, dz):
         if p.role == ROLE_CONTROL:
             ax.plot(p.x, p.y, "s", ms=6, mfc="#9aa3ad", mec="black", mew=0.6, zorder=5)
@@ -259,8 +328,8 @@ def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=20
                             edgecolors="black", linewidths=0.6, zorder=6)
         else:
             ax.plot(p.x, p.y, "o", ms=6, mfc="white", mec="black", mew=0.6, zorder=5)
-        ax.annotate(p.name, (p.x, p.y), xytext=(4, 4), textcoords="offset points", fontsize=6.5, zorder=7,
-                    bbox=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.75))
+        labels.append(Label(p.x, p.y, p.name, mode="point", marker_px=7 * dpi / 72,
+                            box=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.8)))
     dh = [(p, r) for p, r in zip(points, res) if r.dx is not None and p.role != ROLE_CONTROL and p.use]
     if dh:
         mx = max(r.dh for _, r in dh) or 1e-9
@@ -268,8 +337,12 @@ def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=20
         for p, r in dh:
             ax.annotate("", xy=(p.x + r.dx * k, p.y + r.dy * k), xytext=(p.x, p.y), zorder=8,
                         arrowprops=dict(arrowstyle="-|>", lw=1.2, color="#1d3d66", shrinkA=0, shrinkB=0))
-        ax.text(x0 + 0.02 * (x1 - x0), y1 - 0.04 * (y1 - y0), f"Horizontal residuals drawn ×{k:,.0f}",
-                fontsize=7, va="top", zorder=9, bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
+            arrow_tips.append((p.x, p.y, p.x + r.dx * k, p.y + r.dy * k))
+        note = ax.text(x0 + 0.02 * (x1 - x0), y1 - 0.04 * (y1 - y0), f"Horizontal residuals drawn ×{k:,.0f}",
+                       fontsize=7, va="top", zorder=9,
+                       bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
+    else:
+        note = None
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
     ax.set_aspect("equal", adjustable="box")
@@ -277,13 +350,20 @@ def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=20
     bx, by = x0 + (x1 - x0) * 0.04, y0 + (y1 - y0) * 0.06
     ax.plot([bx, bx + L], [by, by], color="black", lw=4, solid_capstyle="butt", zorder=20)
     ax.plot([bx, bx + L / 2], [by, by], color="white", lw=2.4, solid_capstyle="butt", zorder=21)
-    ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {u.xy_name}", ha="center", va="bottom", fontsize=7,
-            zorder=22, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
+    sb_text = ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {u.xy_name}", ha="center", va="bottom", fontsize=7,
+                      zorder=22, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
     if sc is not None:
         cax = fig.add_axes([0.89, 0.15, 0.025, 0.7])
         cb = fig.colorbar(sc, cax=cax)
         cb.set_label("Δz (cm)", fontsize=7)
         cb.ax.tick_params(labelsize=6)
+    fig.canvas.draw()
+    obstacles = [artist_box(sb_text), _bar_box(ax, bx, by, L)] + ([artist_box(note)] if note is not None else [])
+    for ax0, ay0, ax1, ay1 in arrow_tips:  # keep labels off the residual arrows (sampled along each arrow)
+        for f in (0.35, 0.65, 1.0):
+            px, py = ax.transData.transform((ax0 + f * (ax1 - ax0), ay0 + f * (ay1 - ay0)))
+            obstacles.append((px - 5, py - 5, px + 5, py + 5))
+    place_labels(ax, labels, fontsize=6.5, min_fontsize=4.8, obstacles=obstacles, zorder=10)
     fig.savefig(path, facecolor="white")
     return path
 
@@ -339,6 +419,21 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
     def prog(msg, f):
         if progress:
             progress(msg, f)
+
+    _contour_cache = {}
+
+    def _site_contours(surf):
+        """(lines, interval) for a site's maps when the report includes contours (generated once per site)."""
+        if not meta.contours or surf is None:
+            return None
+        if id(surf) not in _contour_cache:
+            from .contours import ContourSettings, generate
+
+            try:
+                _contour_cache[id(surf)] = generate(surf, ContourSettings.from_dict(meta.contours))
+            except ValueError:
+                _contour_cache[id(surf)] = None
+        return _contour_cache[id(surf)]
 
     NAVY = colors.HexColor("#1d3d66")
     GRID = colors.HexColor("#c9d3e0")
@@ -497,7 +592,7 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
             ob = (allb[:, 0].min(), allb[:, 1].min(), allb[:, 2].max(), allb[:, 3].max())
             om = os.path.join(tmp, f"overview{gi}.png")
             oh = 3.4 if multi else 4.0  # shorter maps so two site overviews fit on a page
-            render_map(om, gsurf, gv, ob, units=units or ["yd3"], size=(7.0, oh))
+            render_map(om, gsurf, gv, ob, units=units or ["yd3"], size=(7.0, oh), contours=_site_contours(gsurf))
             if multi:
                 story.append(CondPageBreak(4.5 * inch))
                 story.append(Paragraph(f"Overview — {_esc(name or '(unnamed)')}", h2))
@@ -507,6 +602,18 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                 story.append(CondPageBreak(3.2 * inch))
                 story.append(Paragraph("Overview", h2))
             story.append(Image(om, width=W, height=W * oh / 7.0))
+            cinfo = _site_contours(gsurf)
+            notes_map = []
+            if cinfo is not None and cinfo[0]:
+                ie = (meta.contours or {}).get("index_every", 5)
+                zu = gv[0].result.units["z"] if gv and gv[0].result is not None else ""
+                notes_map.append(f"Contour interval {cinfo[1]:g} {zu}" + (f", index contours every {cinfo[1] * ie:g} {zu}"
+                                                                          if ie else "") + ".")
+            if getattr(gsurf, "exclusion_geom", None) is not None:
+                notes_map.append("Hatched purple areas are excluded (equipment or other objects removed; the ground is "
+                                 "interpolated across them).")
+            if notes_map:
+                story.append(Paragraph(" ".join(notes_map), small))
 
         # ---------------- one page per volume
         n3d = 0
@@ -527,7 +634,7 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                                                                        for k in pkeys), sub))
                 mp = os.path.join(tmp, f"vol{i}.png")
                 render_map(mp, v.surface, same_site, v.polygon.bounds, focus=v, units=units or ["yd3"],
-                           size=(7.0, 3.0))
+                           size=(7.0, 3.0), contours=_site_contours(v.surface))
                 imgs = [Image(mp, width=W, height=W * 3.0 / 7.0)]
                 if meta.include_3d:
                     p3 = os.path.join(tmp, f"vol{i}_3d.png")
@@ -566,6 +673,10 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                                                f"±{r.uncertainty_random:,.2f} random (σz = {s.sigma_z:g} {r.units['z']})"))
                 det.append(("Grid", f"{r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
                             + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
+                if getattr(r, "excluded_area", 0) > 0:
+                    det.append(("Excluded areas", f"{r.excluded_area:,.1f} {pal} "
+                                f"({100 * r.excluded_area / r.polygon_area:.1f}% of the area; equipment or other "
+                                "objects removed and the ground interpolated across them; hatched purple on the map)"))
                 if multi:
                     det.insert(0, ("Site", f"{v.site} — {os.path.basename(v.surface.source) or 'surface'}"))
                 for wmsg in r.warnings:
@@ -633,6 +744,8 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                          "", "", ""])
         out.append(tbl(rows, [2.05 * inch, 0.5 * inch] + [(W - 3.85 * inch) / 3] * 3 + [1.3 * inch], right_from=1))
         notes = []
+        if getattr(st, "datum_note", ""):
+            notes.append(st.datum_note + ".")
         if st.survey_rmse_h or st.survey_rmse_v:
             notes.append("RMSEH and RMSEV include the checkpoint survey accuracy (horizontal "
                          f"{fmt(st.survey_rmse_h, h_cm, u.xy_name, False)}, vertical "

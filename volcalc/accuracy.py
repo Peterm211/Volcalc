@@ -144,19 +144,34 @@ def _guess_order(data, bounds) -> str:
     return max(score, key=score.get)
 
 
-def make_points(rows: list, src_crs=None, dst_crs=None, z_factor: float = 1.0) -> list:
-    """Rows from read_points -> CheckPoints in the surface CRS. z_factor converts the file's elevation
-    units to the surface's vertical units. Descriptions containing GCP/CONTROL mark control points."""
+ROLE_AUTO = "auto"  # import: control if the description says GCP / CONTROL, else checkpoint
+
+
+def make_points(rows: list, src_crs=None, dst_crs=None, z_factor: float = 1.0, plan=None,
+                role: str = ROLE_AUTO) -> list:
+    """Rows from read_points -> CheckPoints in the surface CRS.
+
+    Either `plan` (a vdatum.Plan: horizontal and vertical coordinate systems, units, geoid) or the simple
+    form: src_crs -> dst_crs horizontally, and z_factor converting the file's elevation units to the
+    surface's. role: ROLE_AUTO (descriptions containing GCP / CONTROL mark control points), ROLE_CHECK or
+    ROLE_CONTROL for every point."""
     xs = np.array([r["x"] for r in rows], float)
     ys = np.array([r["y"] for r in rows], float)
-    if src_crs is not None and dst_crs is not None:
-        from pyproj import CRS, Transformer
+    zs = np.array([np.nan if r.get("z") is None else r["z"] for r in rows], float)
+    if plan is not None:
+        from .vdatum import apply
 
-        s, d = CRS.from_user_input(src_crs), CRS.from_user_input(dst_crs)
-        if not s.equals(d):
-            xs, ys = Transformer.from_crs(s, d, always_xy=True).transform(xs, ys)
+        xs, ys, zs = apply(plan, xs, ys, zs)
+    else:
+        if src_crs is not None and dst_crs is not None:
+            from pyproj import CRS, Transformer
+
+            s, d = CRS.from_user_input(src_crs), CRS.from_user_input(dst_crs)
+            if not s.equals(d):
+                xs, ys = Transformer.from_crs(s, d, always_xy=True).transform(xs, ys)
+        zs = zs * z_factor
     pts, seen = [], {}
-    for r, x, y in zip(rows, np.atleast_1d(xs), np.atleast_1d(ys)):
+    for r, x, y, zc in zip(rows, np.atleast_1d(xs), np.atleast_1d(ys), np.atleast_1d(zs)):
         name = str(r["name"])
         if name in seen:  # names must be unique
             seen[name] += 1
@@ -164,12 +179,15 @@ def make_points(rows: list, src_crs=None, dst_crs=None, z_factor: float = 1.0) -
         else:
             seen[name] = 1
         desc = str(r.get("description") or "")
-        role = ROLE_CONTROL if re.search(r"\b(gcp|control|ctrl)\b", desc, re.I) else ROLE_CHECK
+        if role == ROLE_AUTO:
+            rl = ROLE_CONTROL if re.search(r"\b(gcp|control|ctrl)\b", desc, re.I) else ROLE_CHECK
+        else:
+            rl = role
         cover = COVER_VEGETATED if re.search(r"\b(veg|vegetated|vva|brush|forest|weeds|crop)\b", desc, re.I) \
             else COVER_OPEN
         z = r.get("z")
-        pts.append(CheckPoint(name, float(x), float(y), None if z is None else float(z) * z_factor, desc, role,
-                              cover, src={"x": r["x"], "y": r["y"], "z": z}))
+        pts.append(CheckPoint(name, float(x), float(y), None if z is None or not np.isfinite(zc) else float(zc),
+                              desc, rl, cover, src={"x": r["x"], "y": r["y"], "z": z}))
     return pts
 
 
@@ -247,6 +265,14 @@ class AccuracySettings:
     legacy_95: bool = False  # also report NSSDA 95% values
     target_size: float = 0.0  # target width in surface units for snapping; 0 = 0.6 m equivalent
     target_type: str = "auto"  # auto | bright | checker
+    # point import (remembered for the next import): coordinate systems, units, geoid transformation
+    points_crs: str = ""  # horizontal CRS of the point file ("" = the surface's)
+    points_vcrs: str = "same"  # vertical datum of the point file: "same", "ellipsoid" or a CRS (e.g. EPSG:6360)
+    surface_vcrs: str = ""  # the surface's vertical datum when its CRS doesn't say ("" = not set)
+    z_units: str = "same"  # file elevation units when the datum doesn't define them: same | m | usft | ft
+    vertical_op: str = ""  # transformation chosen (PROJ description; "" = the most accurate installed)
+    z_offset: float = 0.0  # added to imported elevations (surface units)
+    datum_note: str = ""  # how the loaded points were converted (shown in the summary, CSV and report)
 
     @classmethod
     def from_dict(cls, d) -> "AccuracySettings":
@@ -607,11 +633,13 @@ def table_rows(points: list, res: list) -> list:
 
 
 def write_csv(path: str, points: list, res: list, stats: Optional[dict] = None, unit: str = "",
-              to_cm: Optional[float] = None) -> None:
+              to_cm: Optional[float] = None, note: str = "") -> None:
     """Residuals per point, then a table of the RMSE values and checks."""
     rows = table_rows(points, res)
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
+        if note:
+            w.writerow(["# " + note])
         cols = list(rows[0].keys()) if rows else []
         w.writerow(cols)
         for r in rows:

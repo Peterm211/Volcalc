@@ -58,6 +58,7 @@ class VolumeResult:
     fill_conv: dict
     net_conv: dict
     warnings: list = field(default_factory=list)
+    excluded_area: float = 0.0  # part of the polygon inside exclusion areas (surface interpolated there)
     # rasters (not serialised)
     dz: Optional[np.ndarray] = field(default=None, repr=False)
     terrain: Optional[np.ndarray] = field(default=None, repr=False)
@@ -92,6 +93,9 @@ class VolumeResult:
             lines.append(f"  (vertical unit assumed = {u['z']}; override with z_unit)")
         if self.void_area > 0:
             lines.append(f"  Voids filled: {self.void_pct:.1f}% of area")
+        if self.excluded_area > 0:
+            lines.append(f"  Excluded areas: {self.excluded_area:,.2f} {self.units['area_label']} "
+                         f"({100 * self.excluded_area / self.polygon_area:.1f}% of area, interpolated)")
         for w in self.warnings:
             lines.append(f"  ! {w}")
         return "\n".join(lines)
@@ -164,6 +168,11 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
             frac = np.where(still, 0.0, frac)
             inside = frac > 0
     void_pct = 100 * void_area / polygon.area
+    excl_geom = getattr(surface, "exclusion_geom", None)
+    excluded_area = float(polygon.intersection(excl_geom).area) if excl_geom is not None else 0.0
+    if excluded_area > 0.25 * polygon.area:
+        warnings.append(f"{100 * excluded_area / polygon.area:.0f}% of the polygon is in exclusion areas, where the "
+                        "surface was interpolated.")
     if void_pct > 10:
         warnings.append(f"{void_pct:.1f}% of the polygon had no data and was interpolated.")
 
@@ -218,6 +227,7 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
         cells=int(inside.sum()),
         void_area=void_area,
         void_pct=float(void_pct),
+        excluded_area=excluded_area,
         perimeter_misfit_mean=mis_mean,
         perimeter_misfit_rmse=mis_rmse,
         volume_per_unit_base_shift=integrated_area,

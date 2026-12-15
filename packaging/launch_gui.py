@@ -4,6 +4,17 @@ import sys
 
 if __name__ == "__main__":
     multiprocessing.freeze_support()
+    if "--check-imports" in sys.argv:  # build check: can the GUI's modules load? (exit code 0/1, no window)
+        try:
+            import volcalc.gui.app  # noqa: F401
+            import volcalc.gui.map_view  # noqa: F401
+        except Exception:  # noqa: BLE001
+            import traceback
+
+            with open(sys.argv[sys.argv.index("--check-imports") + 1], "w") as f:
+                traceback.print_exc(file=f)
+            sys.exit(1)
+        sys.exit(0)
     from volcalc.gui.app import run_app
 
     args = sys.argv[1:]
