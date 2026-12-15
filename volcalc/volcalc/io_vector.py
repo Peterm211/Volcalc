@@ -145,7 +145,7 @@ def write_results_csv(path: str, results: list[dict]):
     cols = ["name", "base_label", "cut", "fill", "net", "cut_yd3", "fill_yd3", "net_yd3", "cut_m3", "fill_m3",
             "net_m3", "polygon_area", "cell_size", "void_pct", "perimeter_misfit_mean", "perimeter_misfit_rmse",
             "uncertainty_systematic", "volume_unit", "area_unit", "warnings",
-            "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3"]
+            "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3", "excluded_area"]
     with_site = any("site" in r for r in results)  # multi-site export: site name in the first column
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -158,4 +158,5 @@ def write_results_csv(path: str, results: list[dict]):
                         r["perimeter_misfit_rmse"], r["uncertainty_systematic"], r["units"]["volume_label"],
                         r["units"]["area_label"], "; ".join(r["warnings"]),
                         r["cut_conv"]["ft3"], r["fill_conv"]["ft3"], r["net_conv"]["ft3"],
-                        r["cut_conv"]["usft3"], r["fill_conv"]["usft3"], r["net_conv"]["usft3"]])
+                        r["cut_conv"]["usft3"], r["fill_conv"]["usft3"], r["net_conv"]["usft3"],
+                        r.get("excluded_area", 0.0)])

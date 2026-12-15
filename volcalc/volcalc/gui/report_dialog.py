@@ -12,7 +12,8 @@ SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"), 
 
 
 class ReportDialog(QDialog):
-    def __init__(self, meta: ReportMeta, scope: str = "all", n_selected: int = 0, n_sites: int = 1, parent=None):
+    def __init__(self, meta: ReportMeta, scope: str = "all", n_selected: int = 0, n_sites: int = 1,
+                 n_checkpoints: int = 0, contour_settings=None, contour_text: str = "", parent=None):
         super().__init__(parent)
         self.setWindowTitle("Create PDF Report")
         self.setMinimumWidth(520)
@@ -33,6 +34,7 @@ class ReportDialog(QDialog):
         logo_row = QHBoxLayout()
         logo_row.addWidget(self.logo, 1)
         logo_row.addWidget(browse)
+        self._include_accuracy = meta.include_accuracy
         self.notes = QPlainTextEdit(meta.notes)
         self.notes.setPlaceholderText("Optional notes: equipment, ground checks, exclusions… (blank line = new paragraph)")
         self.notes.setFixedHeight(90)
@@ -44,6 +46,16 @@ class ReportDialog(QDialog):
         self.view3d.setChecked(meta.include_3d)
         self.pages.toggled.connect(self.view3d.setEnabled)
         self.view3d.setEnabled(meta.include_volume_pages)
+        self.accuracy = QCheckBox(f"Accuracy assessment ({n_checkpoints} surveyed points)" if n_checkpoints else
+                                  "Accuracy assessment (no surveyed points loaded)")
+        self.accuracy.setToolTip("Tools ▸ Accuracy Assessment: checkpoint residuals, RMSE and the ASPRS statement")
+        self.accuracy.setChecked(meta.include_accuracy and n_checkpoints > 0)
+        self.accuracy.setEnabled(n_checkpoints > 0)
+        self._contour_settings = contour_settings
+        self.contours = QCheckBox("Contours on the maps" + (f" ({contour_text})" if contour_text else ""))
+        self.contours.setToolTip("Uses the settings from Tools ▸ Contours…; index contours are labelled")
+        self.contours.setChecked(meta.contours is not None and contour_settings is not None)
+        self.contours.setEnabled(contour_settings is not None)
         for label, w in (("Title", self.title), ("Location", self.site), ("Client", self.client),
                          ("Survey date", self.date), ("Prepared by", self.by), ("Organization", self.org)):
             form.addRow(label, w)
@@ -52,6 +64,8 @@ class ReportDialog(QDialog):
         form.addRow("Volumes", self.scope)
         form.addRow(self.pages)
         form.addRow(self.view3d)
+        form.addRow(self.accuracy)
+        form.addRow(self.contours)
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("Create PDF…")
@@ -69,5 +83,8 @@ class ReportDialog(QDialog):
                           client=self.client.text().strip(), survey_date=self.date.text().strip(),
                           prepared_by=self.by.text().strip(), organization=self.org.text().strip(),
                           notes=self.notes.toPlainText(), logo_path=self.logo.text().strip(),
-                          include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked())
+                          include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked(),
+                          include_accuracy=self.accuracy.isChecked() if self.accuracy.isEnabled()
+                          else self._include_accuracy,
+                          contours=self._contour_settings if self.contours.isChecked() else None)
         return meta, self.scope.currentData()

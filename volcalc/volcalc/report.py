@@ -18,6 +18,7 @@ from matplotlib.figure import Figure
 
 from . import __version__
 from .display import DisplaySettings
+from .labels import Label, artist_box, place_labels
 from .units import VOLUME_UNITS
 
 ProgressFn = Optional[Callable[[str, float], None]]
@@ -35,6 +36,8 @@ class ReportMeta:
     logo_path: str = ""
     include_volume_pages: bool = True
     include_3d: bool = True
+    include_accuracy: bool = True  # accuracy assessment section, when the site has surveyed checkpoints
+    contours: Optional[dict] = None  # ContourSettings (as a dict) to draw contours on the maps; None = no contours
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -70,9 +73,64 @@ def _cutfill_cmap(base_color, terrain_color):
     return LinearSegmentedColormap.from_list("cutfill", [to_rgb(base_color), (1, 1, 1), to_rgb(terrain_color)])
 
 
+def _bar_box(ax, bx, by, length, pad=4.0):
+    """Display box of the scale bar (a thick line from (bx, by) to (bx + length, by))."""
+    (x0, y0), (x1, y1) = ax.transData.transform([(bx, by), (bx + length, by)])
+    return (min(x0, x1) - pad, min(y0, y1) - pad, max(x0, x1) + pad, max(y0, y1) + pad)
+
+
+def _draw_exclusions(ax, geom, zorder=8):
+    """Exclusion areas: red outline with diagonal hatching."""
+    from matplotlib.patches import PathPatch
+    from matplotlib.path import Path as MPath
+
+    if geom is None or geom.is_empty:
+        return []
+    out = []
+    for poly in getattr(geom, "geoms", [geom]):
+        if poly.geom_type != "Polygon":
+            continue
+        rings = [np.asarray(poly.exterior.coords)[:, :2]] + [np.asarray(r.coords)[:, :2] for r in poly.interiors]
+        verts = np.concatenate(rings)
+        codes = np.concatenate([[MPath.MOVETO] + [MPath.LINETO] * (len(r) - 2) + [MPath.CLOSEPOLY] for r in rings])
+        out.append(ax.add_patch(PathPatch(MPath(verts, codes), facecolor=(0.65, 0.25, 0.95, 0.22),
+                                          edgecolor="#b44dff", hatch="////", lw=1.4, zorder=zorder)))
+    return out
+
+
+def _draw_contours(ax, lines, interval, labels=True, zorder=4, light_bg=True, label_spacing=None):
+    """Contour lines (thin minor, thicker index) with elevation labels on the index contours."""
+    from matplotlib.collections import LineCollection
+    import matplotlib.patheffects as pe
+
+    from .contours import label_points, level_text
+
+    minor = [ln.xy for ln in lines if not ln.index]
+    major = [ln.xy for ln in lines if ln.index]
+    c_minor, c_major = ("#8a6a3a", "#5a3d16") if light_bg else ("#c8a165", "#ffd27a")
+    arts = []
+    if minor:
+        arts.append(ax.add_collection(LineCollection(minor, colors=c_minor, linewidths=0.45, alpha=0.85,
+                                                     zorder=zorder)))
+    if major:
+        arts.append(ax.add_collection(LineCollection(major, colors=c_major, linewidths=1.0, zorder=zorder)))
+    if labels and major:
+        x0, x1 = ax.get_xlim()
+        spacing = label_spacing or abs(x1 - x0) / 4
+        halo = [pe.withStroke(linewidth=2.2, foreground="white" if light_bg else "#20242a")]
+        for x, y, ang, level in label_points(lines, spacing, max_labels=300):
+            if not (min(x0, x1) <= x <= max(x0, x1)):
+                continue
+            arts.append(ax.text(x, y, level_text(level, interval), fontsize=5.5, color=c_major, rotation=ang,
+                                rotation_mode="anchor", ha="center", va="center", zorder=zorder + 0.5,
+                                path_effects=halo, clip_on=True))
+    return arts
+
+
 def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str] = ("yd3",),
-               size=(7.0, 4.4), dpi=200):
-    """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar."""
+               size=(7.0, 4.4), dpi=200, contours=None):
+    """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar.
+    contours: optional (lines, interval) drawn under the volumes; exclusion areas of the surface are hatched."""
     units = list(units)
     fig = Figure(figsize=size, dpi=dpi, facecolor="white")
     FigureCanvasAgg(fig)
@@ -93,7 +151,13 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
                   interpolation="bilinear", zorder=0)
     except ValueError:
         pass
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    if contours is not None and contours[0]:
+        _draw_contours(ax, contours[0], contours[1], labels=True, zorder=4, light_bg=True)
+    _draw_exclusions(ax, getattr(surface, "exclusion_geom", None), zorder=8)
     mappable = None
+    labels = []
     for v in vols:
         r, d = v.result, v.display
         if r is None:
@@ -118,8 +182,8 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
             c = v.polygon.representative_point()
             net = (f"{r.net_conv[units[0]]:,.0f} {VOLUME_UNITS[units[0]][0]}" if units
                    else f"{r.net:,.0f} {r.units['volume_label']}")
-            ax.text(c.x, c.y, f"{v.name}\n{net}", ha="center", va="center", fontsize=7, color="white", zorder=12,
-                    bbox=dict(boxstyle="round,pad=0.25", fc="#000000b0", ec="none"))
+            labels.append(Label(c.x, c.y, f"{v.name}\n{net}", mode="center", color="white",
+                                box=dict(boxstyle="round,pad=0.25", fc="#000000b0", ec="none")))
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
     ax.set_aspect("equal", adjustable="box")
@@ -129,16 +193,20 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
     bx, by = x0 + (x1 - x0) * 0.04, y0 + (y1 - y0) * 0.06
     ax.plot([bx, bx + L], [by, by], color="black", lw=4, solid_capstyle="butt", zorder=20)
     ax.plot([bx, bx + L / 2], [by, by], color="white", lw=2.4, solid_capstyle="butt", zorder=21)
-    ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {unit}", ha="center", va="bottom", fontsize=7, zorder=22,
-            bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
+    sb_text = ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {unit}", ha="center", va="bottom", fontsize=7,
+                      zorder=22, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
     nx, ny = x1 - (x1 - x0) * 0.05, y1 - (y1 - y0) * 0.16
-    ax.annotate("N", xy=(nx, y1 - (y1 - y0) * 0.05), xytext=(nx, ny), ha="center", va="top", fontsize=9,
-                fontweight="bold", zorder=22, arrowprops=dict(arrowstyle="-|>", lw=1.6, color="black"))
+    north = ax.annotate("N", xy=(nx, y1 - (y1 - y0) * 0.05), xytext=(nx, ny), ha="center", va="top", fontsize=9,
+                        fontweight="bold", zorder=22, arrowprops=dict(arrowstyle="-|>", lw=1.6, color="black"))
     if mappable is not None:
         cax = fig.add_axes([0.80, 0.08, 0.025, 0.4])
         cb = fig.colorbar(mappable, cax=cax)
         cb.ax.tick_params(labelsize=6)
         cb.set_label(f"terrain − base ({focus.result.units['z']})\ncut (+) / fill (−)", fontsize=6.5)
+    if labels:  # volume names: kept apart, inside the map, clear of the scale bar and north arrow
+        fig.canvas.draw()
+        place_labels(ax, labels, fontsize=7, min_fontsize=5,
+                     obstacles=[artist_box(sb_text), _bar_box(ax, bx, by, L), artist_box(north, pad=4)])
     fig.savefig(path, dpi=dpi, facecolor="white")
 
 
@@ -216,11 +284,98 @@ def _surface_rows(surface) -> list:
     return rows
 
 
+def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=200) -> str:
+    """Checkpoints over a hillshade: dots coloured by Δz, arrows for the horizontal residuals (enlarged)."""
+    from matplotlib.colors import TwoSlopeNorm
+
+    from .accuracy import ROLE_CONTROL
+    from .units import units_from_crs
+
+    fig = Figure(figsize=size, dpi=dpi, facecolor="white")
+    FigureCanvasAgg(fig)
+    ax = fig.add_axes([0, 0, 0.86, 1])
+    ax.set_axis_off()
+    xs = np.array([p.x for p in points])
+    ys = np.array([p.y for p in points])
+    span = max(xs.max() - xs.min(), ys.max() - ys.min(), 20 * max(surface.dx, surface.dy))
+    b = (xs.min() - 0.08 * span, ys.min() - 0.08 * span, xs.max() + 0.08 * span, ys.max() + 0.08 * span)
+    x0, y0, x1, y1 = _fit_bounds(b, size[0] * 0.86 / size[1], pad=0.02)
+    try:
+        win = surface.crop((x0, y0, x1, y1), pad_cells=2)
+        z, tr = win.display_grid(3_000_000)
+        valid = np.isfinite(z)
+        zf = np.where(valid, z, np.nanmin(z) if valid.any() else 0)
+        hs = LightSource(azdeg=315, altdeg=45).hillshade(zf, vert_exag=1.0, dx=abs(tr.a), dy=abs(tr.e))
+        g = 0.35 + 0.6 * hs
+        rows, cols = z.shape
+        ax.imshow(np.dstack([g, g, g, valid.astype(float)]), extent=(tr.c, tr.c + cols * tr.a, tr.f + rows * tr.e,
+                  tr.f), origin="upper", interpolation="bilinear", zorder=0)
+    except ValueError:
+        pass
+    u = units_from_crs(surface.crs)
+    z_cm = u.z_to_m * 100 if u.z_to_m and np.isfinite(u.z_to_m) else 1.0
+    dz = np.array([r.dz if (r.dz is not None and p.role != ROLE_CONTROL) else np.nan for p, r in zip(points, res)])
+    vmax = float(np.nanmax(np.abs(dz))) * z_cm if np.isfinite(dz).any() else 1.0
+    vmax = max(vmax, 1e-6)
+    sc = None
+    labels = []
+    arrow_tips = []
+    for p, r, d in zip(points, res, dz):
+        if p.role == ROLE_CONTROL:
+            ax.plot(p.x, p.y, "s", ms=6, mfc="#9aa3ad", mec="black", mew=0.6, zorder=5)
+        elif np.isfinite(d):
+            sc = ax.scatter([p.x], [p.y], c=[d * z_cm], cmap="RdBu_r", norm=TwoSlopeNorm(0, -vmax, vmax), s=46,
+                            edgecolors="black", linewidths=0.6, zorder=6)
+        else:
+            ax.plot(p.x, p.y, "o", ms=6, mfc="white", mec="black", mew=0.6, zorder=5)
+        labels.append(Label(p.x, p.y, p.name, mode="point", marker_px=7 * dpi / 72,
+                            box=dict(boxstyle="round,pad=0.12", fc="white", ec="none", alpha=0.8)))
+    dh = [(p, r) for p, r in zip(points, res) if r.dx is not None and p.role != ROLE_CONTROL and p.use]
+    if dh:
+        mx = max(r.dh for _, r in dh) or 1e-9
+        k = 0.10 * (x1 - x0) / mx  # longest arrow = 10% of the map width
+        for p, r in dh:
+            ax.annotate("", xy=(p.x + r.dx * k, p.y + r.dy * k), xytext=(p.x, p.y), zorder=8,
+                        arrowprops=dict(arrowstyle="-|>", lw=1.2, color="#1d3d66", shrinkA=0, shrinkB=0))
+            arrow_tips.append((p.x, p.y, p.x + r.dx * k, p.y + r.dy * k))
+        note = ax.text(x0 + 0.02 * (x1 - x0), y1 - 0.04 * (y1 - y0), f"Horizontal residuals drawn ×{k:,.0f}",
+                       fontsize=7, va="top", zorder=9,
+                       bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85))
+    else:
+        note = None
+    ax.set_xlim(x0, x1)
+    ax.set_ylim(y0, y1)
+    ax.set_aspect("equal", adjustable="box")
+    L = _nice_length((x1 - x0) / 5)
+    bx, by = x0 + (x1 - x0) * 0.04, y0 + (y1 - y0) * 0.06
+    ax.plot([bx, bx + L], [by, by], color="black", lw=4, solid_capstyle="butt", zorder=20)
+    ax.plot([bx, bx + L / 2], [by, by], color="white", lw=2.4, solid_capstyle="butt", zorder=21)
+    sb_text = ax.text(bx + L / 2, by + (y1 - y0) * 0.025, f"{L:g} {u.xy_name}", ha="center", va="bottom", fontsize=7,
+                      zorder=22, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.8))
+    if sc is not None:
+        cax = fig.add_axes([0.89, 0.15, 0.025, 0.7])
+        cb = fig.colorbar(sc, cax=cax)
+        cb.set_label("Δz (cm)", fontsize=7)
+        cb.ax.tick_params(labelsize=6)
+    fig.canvas.draw()
+    obstacles = [artist_box(sb_text), _bar_box(ax, bx, by, L)] + ([artist_box(note)] if note is not None else [])
+    for ax0, ay0, ax1, ay1 in arrow_tips:  # keep labels off the residual arrows (sampled along each arrow)
+        for f in (0.35, 0.65, 1.0):
+            px, py = ax.transData.transform((ax0 + f * (ax1 - ax0), ay0 + f * (ay1 - ay0)))
+            obstacles.append((px - 5, py - 5, px + 5, py + 5))
+    place_labels(ax, labels, fontsize=6.5, min_fontsize=4.8, obstacles=obstacles, zorder=10)
+    fig.savefig(path, facecolor="white")
+    return path
+
+
 def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
-                 units: Iterable[str] = ("yd3", "m3"), progress: ProgressFn = None) -> dict:
+                 units: Iterable[str] = ("yd3", "m3"), progress: ProgressFn = None,
+                 accuracy: Optional[list] = None) -> dict:
     """volumes: objects with .name, .polygon, .settings, .result (computed) and .display (DisplaySettings or
     dict). For a multi-site report, each volume also has .site (site name) and .surface (that site's surface);
-    `surface` may then be None. Returns {'pages': n, 'volumes': n, 'views_3d': n, 'sites': n}."""
+    `surface` may then be None. accuracy: optional list of {'site', 'surface', 'points', 'settings'} for an
+    accuracy-assessment section per site (volumes may then be empty).
+    Returns {'pages': n, 'volumes': n, 'views_3d': n, 'sites': n}."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import ParagraphStyle
@@ -243,10 +398,15 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
         vols.append(SimpleNamespace(name=v.name, polygon=v.polygon, settings=v.settings, result=v.result,
                                     display=disp, visible=True, site=getattr(v, "site", None) or "",
                                     surface=vsurf))
-    if not vols:
+    accuracy = [a for a in (accuracy or []) if a.get("points")]
+    n3d = 0
+    if not vols and not accuracy:
         raise ValueError("No computed volumes to report.")
     # sites in first-appearance order: [(name, surface, [volumes])]
     groups = []
+    for a in ([] if vols else accuracy):  # accuracy-only report
+        if not any(g[0] == a.get("site", "") for g in groups):
+            groups.append((a.get("site", "") or "", a["surface"], []))
     for v in vols:
         g = next((g for g in groups if g[0] == v.site and g[1] is v.surface), None)
         if g is None:
@@ -259,6 +419,21 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
     def prog(msg, f):
         if progress:
             progress(msg, f)
+
+    _contour_cache = {}
+
+    def _site_contours(surf):
+        """(lines, interval) for a site's maps when the report includes contours (generated once per site)."""
+        if not meta.contours or surf is None:
+            return None
+        if id(surf) not in _contour_cache:
+            from .contours import ContourSettings, generate
+
+            try:
+                _contour_cache[id(surf)] = generate(surf, ContourSettings.from_dict(meta.contours))
+            except ValueError:
+                _contour_cache[id(surf)] = None
+        return _contour_cache[id(surf)]
 
     NAVY = colors.HexColor("#1d3d66")
     GRID = colors.HexColor("#c9d3e0")
@@ -310,7 +485,7 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
     def q(r, which):  # cut/fill/net in the summary unit
         return getattr(r, which) if common is None else getattr(r, which + "_conv")[common]
 
-    vl = vols[0].result.units["volume_label"] if common is None else VOLUME_UNITS[common][0]
+    vl = vols[0].result.units["volume_label"] if (common is None and vols) else VOLUME_UNITS[common or "m3"][0]
 
     # ---------------- page 1: title, project info, summary, overview map
     head = [Paragraph(_esc(meta.title or "Volume Report"), h1)]
@@ -347,150 +522,273 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
     story.append(tbl([list(r) for r in info], [1.35 * inch, W - 1.35 * inch], header=False))
     story.append(Spacer(1, 10))
 
-    ucols = [VOLUME_UNITS[k][0] for k in units if VOLUME_UNITS[k][0] != vl]
-    ukeys = [k for k in units if VOLUME_UNITS[k][0] != vl]
+    if vols:
+        ucols = [VOLUME_UNITS[k][0] for k in units if VOLUME_UNITS[k][0] != vl]
+        ukeys = [k for k in units if VOLUME_UNITS[k][0] != vl]
 
-    def summary_table(group_vols, first_col):
-        g_areas = {v.result.units["area_label"] for v in group_vols}
-        gal = next(iter(g_areas)) if len(g_areas) == 1 else None  # one site = one area unit
+        def summary_table(group_vols, first_col):
+            g_areas = {v.result.units["area_label"] for v in group_vols}
+            gal = next(iter(g_areas)) if len(g_areas) == 1 else None  # one site = one area unit
 
-        def area_txt(r):
-            return f"{r.polygon_area:,.1f}" if gal else f"{r.polygon_area:,.1f} {r.units['area_label']}"
+            def area_txt(r):
+                return f"{r.polygon_area:,.1f}" if gal else f"{r.polygon_area:,.1f} {r.units['area_label']}"
 
-        hdr = [first_col, "Base surface", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"] \
-            + [f"Net ({u})" for u in ucols] + ([f"Area ({gal})"] if gal else ["Area"])
-        rows = [hdr]
-        tot = {"cut": 0.0, "fill": 0.0, "net": 0.0, "area": 0.0, **{k: 0.0 for k in ukeys}}
-        for v in group_vols:
-            r = v.result
-            rows.append([v.name, r.base_label.replace(" (Default)", ""), f"{q(r, 'cut'):,.1f}",
-                         f"{q(r, 'fill'):,.1f}", f"{q(r, 'net'):,.1f}"] + [f"{r.net_conv[k]:,.1f}" for k in ukeys]
-                        + [area_txt(r)])
-            for key in ("cut", "fill", "net"):
-                tot[key] += q(r, key)
-            tot["area"] += r.polygon_area
-            for k in ukeys:
-                tot[k] += r.net_conv[k]
-        if len(group_vols) > 1:
-            rows.append(["Total", "", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}", f"{tot['net']:,.1f}"]
-                        + [f"{tot[k]:,.1f}" for k in ukeys] + [f"{tot['area']:,.1f}" if gal else ""])
-        n_num = len(hdr) - 2
-        num_w = (W - 1.45 * inch - 1.35 * inch) / n_num
-        return tbl(rows, [1.45 * inch, 1.35 * inch] + [num_w] * n_num, right_from=2,
-                   bold_last=len(group_vols) > 1), tot
+            hdr = [first_col, "Base surface", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"] \
+                + [f"Net ({u})" for u in ucols] + ([f"Area ({gal})"] if gal else ["Area"])
+            rows = [hdr]
+            tot = {"cut": 0.0, "fill": 0.0, "net": 0.0, "area": 0.0, **{k: 0.0 for k in ukeys}}
+            for v in group_vols:
+                r = v.result
+                rows.append([v.name, r.base_label.replace(" (Default)", ""), f"{q(r, 'cut'):,.1f}",
+                             f"{q(r, 'fill'):,.1f}", f"{q(r, 'net'):,.1f}"] + [f"{r.net_conv[k]:,.1f}" for k in ukeys]
+                            + [area_txt(r)])
+                for key in ("cut", "fill", "net"):
+                    tot[key] += q(r, key)
+                tot["area"] += r.polygon_area
+                for k in ukeys:
+                    tot[k] += r.net_conv[k]
+            if len(group_vols) > 1:
+                rows.append(["Total", "", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}", f"{tot['net']:,.1f}"]
+                            + [f"{tot[k]:,.1f}" for k in ukeys] + [f"{tot['area']:,.1f}" if gal else ""])
+            n_num = len(hdr) - 2
+            num_w = (W - 1.45 * inch - 1.35 * inch) / n_num
+            return tbl(rows, [1.45 * inch, 1.35 * inch] + [num_w] * n_num, right_from=2,
+                       bold_last=len(group_vols) > 1), tot
 
-    if not multi:
-        story.append(Paragraph("Volume summary", h2))
-        story.append(summary_table(vols, "Volume")[0])
-    else:
-        # totals by site, then one table per site
-        story.append(Paragraph("Totals by site", h2))
-        site_rows = [["Site", "Volumes", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"]
-                     + [f"Net ({u})" for u in ucols]]
-        grand = {"cut": 0.0, "fill": 0.0, "net": 0.0, **{k: 0.0 for k in ukeys}}
-        per_site = []
-        for name, _surf, gv in groups:
-            t, tot = summary_table(gv, "Volume")
-            per_site.append((name, t))
-            site_rows.append([name or "(unnamed)", f"{len(gv)}", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}",
-                              f"{tot['net']:,.1f}"] + [f"{tot[k]:,.1f}" for k in ukeys])
-            for key in grand:
-                grand[key] += tot[key]
-        site_rows.append(["All sites", f"{len(vols)}", f"{grand['cut']:,.1f}", f"{grand['fill']:,.1f}",
-                          f"{grand['net']:,.1f}"] + [f"{grand[k]:,.1f}" for k in ukeys])
-        n_num = len(site_rows[0]) - 2
-        num_w = (W - 1.8 * inch - 0.7 * inch) / n_num
-        story.append(tbl(site_rows, [1.8 * inch, 0.7 * inch] + [num_w] * n_num, right_from=1, bold_last=True))
-        if common is not None:
-            story.append(Paragraph(f"The sites use different native units, so cut, fill and net are given in "
-                                   f"{_esc(vl)} throughout.", small))
-        for name, t in per_site:
-            story.append(CondPageBreak(1.4 * inch))
-            story.append(Paragraph(f"Volume summary — {_esc(name or '(unnamed)')}", h2))
-            story.append(t)
-    story.append(Paragraph("Cut = material above the base surface; fill = space below it; net = cut − fill.", small))
-
-    for gi, (name, gsurf, gv) in enumerate(groups):
-        prog("Drawing overview map" + (f" — {name}" if multi else ""), 0.05 * (gi + 1) / len(groups))
-        allb = np.array([v.polygon.bounds for v in gv])
-        ob = (allb[:, 0].min(), allb[:, 1].min(), allb[:, 2].max(), allb[:, 3].max())
-        om = os.path.join(tmp, f"overview{gi}.png")
-        oh = 3.4 if multi else 4.0  # shorter maps so two site overviews fit on a page
-        render_map(om, gsurf, gv, ob, units=units or ["yd3"], size=(7.0, oh))
-        if multi:
-            story.append(CondPageBreak(4.5 * inch))
-            story.append(Paragraph(f"Overview — {_esc(name or '(unnamed)')}", h2))
-            story.append(tbl([list(r) for r in _surface_rows(gsurf)], [1.35 * inch, W - 1.35 * inch], header=False))
-            story.append(Spacer(1, 4))
+        if not multi:
+            story.append(Paragraph("Volume summary", h2))
+            story.append(summary_table(vols, "Volume")[0])
         else:
-            story.append(CondPageBreak(3.2 * inch))
-            story.append(Paragraph("Overview", h2))
-        story.append(Image(om, width=W, height=W * oh / 7.0))
+            # totals by site, then one table per site
+            story.append(Paragraph("Totals by site", h2))
+            site_rows = [["Site", "Volumes", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"]
+                         + [f"Net ({u})" for u in ucols]]
+            grand = {"cut": 0.0, "fill": 0.0, "net": 0.0, **{k: 0.0 for k in ukeys}}
+            per_site = []
+            for name, _surf, gv in groups:
+                t, tot = summary_table(gv, "Volume")
+                per_site.append((name, t))
+                site_rows.append([name or "(unnamed)", f"{len(gv)}", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}",
+                                  f"{tot['net']:,.1f}"] + [f"{tot[k]:,.1f}" for k in ukeys])
+                for key in grand:
+                    grand[key] += tot[key]
+            site_rows.append(["All sites", f"{len(vols)}", f"{grand['cut']:,.1f}", f"{grand['fill']:,.1f}",
+                              f"{grand['net']:,.1f}"] + [f"{grand[k]:,.1f}" for k in ukeys])
+            n_num = len(site_rows[0]) - 2
+            num_w = (W - 1.8 * inch - 0.7 * inch) / n_num
+            story.append(tbl(site_rows, [1.8 * inch, 0.7 * inch] + [num_w] * n_num, right_from=1, bold_last=True))
+            if common is not None:
+                story.append(Paragraph(f"The sites use different native units, so cut, fill and net are given in "
+                                       f"{_esc(vl)} throughout.", small))
+            for name, t in per_site:
+                story.append(CondPageBreak(1.4 * inch))
+                story.append(Paragraph(f"Volume summary — {_esc(name or '(unnamed)')}", h2))
+                story.append(t)
+        story.append(Paragraph("Cut = material above the base surface; fill = space below it; net = cut − fill.", small))
 
-    # ---------------- one page per volume
-    n3d = 0
-    if meta.include_volume_pages:
-        for i, v in enumerate(vols):
-            prog(f"Volume page: {v.name}", 0.1 + 0.8 * i / len(vols))
-            r, s = v.result, v.settings
-            # this page uses the volume's own (native) unit, plus the chosen units
-            pvl, pal = r.units["volume_label"], r.units["area_label"]
-            pkeys = [k for k in units if VOLUME_UNITS[k][0] != pvl]
-            pcols = [VOLUME_UNITS[k][0] for k in pkeys]
-            same_site = [w for w in vols if w.surface is v.surface]
-            story.append(PageBreak())
-            story.append(Paragraph(_esc(v.name), h1))
-            story.append(Paragraph((f"{_esc(v.site)} · " if multi and v.site else "")
-                                   + f"{_esc(r.base_label.replace(' (Default)', ''))} base · net "
-                                   f"{r.net:,.1f} {pvl}" + "".join(f" · {r.net_conv[k]:,.1f} {VOLUME_UNITS[k][0]}"
-                                                                   for k in pkeys), sub))
-            mp = os.path.join(tmp, f"vol{i}.png")
-            render_map(mp, v.surface, same_site, v.polygon.bounds, focus=v, units=units or ["yd3"],
-                       size=(7.0, 3.0))
-            imgs = [Image(mp, width=W, height=W * 3.0 / 7.0)]
-            if meta.include_3d:
-                p3 = os.path.join(tmp, f"vol{i}_3d.png")
-                if render_3d(p3, v.surface, v):
-                    imgs.append(Spacer(1, 4))
-                    imgs.append(Image(p3, width=W * 0.6, height=W * 0.6 * 950 / 1500))
-                    n3d += 1
-            story.append(KeepTogether(imgs))
-            res = [["Result", f"{pvl}"] + pcols]
-            res.append(["Cut (above base)", f"{r.cut:,.2f}"] + [f"{r.cut_conv[k]:,.2f}" for k in pkeys])
-            res.append(["Fill (below base)", f"{r.fill:,.2f}"] + [f"{r.fill_conv[k]:,.2f}" for k in pkeys])
-            res.append(["Net (cut − fill)", f"{r.net:,.2f}"] + [f"{r.net_conv[k]:,.2f}" for k in pkeys])
-            cw = (W - 1.6 * inch) / (len(res[0]) - 1)
-            story.append(Spacer(1, 6))
-            story.append(tbl(res, [1.6 * inch] + [cw] * (len(res[0]) - 1), right_from=1))
-            bs = r.base_stats
-            if r.base_method == "custom":
-                base_lvl = f"{r.base_surface.constant:,.3f} {r.units['z']}"
-            else:
-                base_lvl = (f"{bs['perimeter_z_min']:,.2f} / {bs['perimeter_z_mean']:,.2f} / "
-                            f"{bs['perimeter_z_max']:,.2f} {r.units['z']} (min / mean / max at the perimeter)")
-            det = [("2D area", f"{r.polygon_area:,.1f} {pal}"),
-                   ("Base surface", r.base_label.replace(" (Default)", "")
-                    + (" from a densified perimeter" if s.perimeter_sampling == "densified" else
-                       " from the perimeter vertices")),
-                   ("Base elevation", base_lvl),
-                   ("Perimeter fit", f"terrain − base along the perimeter: mean {r.perimeter_misfit_mean:+.3f}, "
-                                     f"RMSE {r.perimeter_misfit_rmse:.3f} {r.units['z']}"),
-                   ("Sensitivity", f"{r.volume_per_unit_base_shift:,.0f} {pvl} per 1 {r.units['z']} of base "
-                                   f"elevation error")]
-            if "plane_rmse" in bs:
-                det.append(("Fitted plane", f"RMSE {bs['plane_rmse']:.3f} {r.units['z']}, slope "
-                                            f"{bs['plane_slope_pct']:.1f}%"))
-            if r.uncertainty_systematic is not None:
-                det.append(("Uncertainty", f"±{r.uncertainty_systematic:,.1f} {pvl} systematic, "
-                                           f"±{r.uncertainty_random:,.2f} random (σz = {s.sigma_z:g} {r.units['z']})"))
-            det.append(("Grid", f"{r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
-                        + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
+        for gi, (name, gsurf, gv) in enumerate(groups):
+            prog("Drawing overview map" + (f" — {name}" if multi else ""), 0.05 * (gi + 1) / len(groups))
+            allb = np.array([v.polygon.bounds for v in gv])
+            ob = (allb[:, 0].min(), allb[:, 1].min(), allb[:, 2].max(), allb[:, 3].max())
+            om = os.path.join(tmp, f"overview{gi}.png")
+            oh = 3.4 if multi else 4.0  # shorter maps so two site overviews fit on a page
+            render_map(om, gsurf, gv, ob, units=units or ["yd3"], size=(7.0, oh), contours=_site_contours(gsurf))
             if multi:
-                det.insert(0, ("Site", f"{v.site} — {os.path.basename(v.surface.source) or 'surface'}"))
-            for wmsg in r.warnings:
-                det.append(("Note", wmsg))
-            story.append(Spacer(1, 6))
-            story.append(tbl([list(x) for x in det], [1.35 * inch, W - 1.35 * inch], header=False))
+                story.append(CondPageBreak(4.5 * inch))
+                story.append(Paragraph(f"Overview — {_esc(name or '(unnamed)')}", h2))
+                story.append(tbl([list(r) for r in _surface_rows(gsurf)], [1.35 * inch, W - 1.35 * inch], header=False))
+                story.append(Spacer(1, 4))
+            else:
+                story.append(CondPageBreak(3.2 * inch))
+                story.append(Paragraph("Overview", h2))
+            story.append(Image(om, width=W, height=W * oh / 7.0))
+            cinfo = _site_contours(gsurf)
+            notes_map = []
+            if cinfo is not None and cinfo[0]:
+                ie = (meta.contours or {}).get("index_every", 5)
+                zu = gv[0].result.units["z"] if gv and gv[0].result is not None else ""
+                notes_map.append(f"Contour interval {cinfo[1]:g} {zu}" + (f", index contours every {cinfo[1] * ie:g} {zu}"
+                                                                          if ie else "") + ".")
+            if getattr(gsurf, "exclusion_geom", None) is not None:
+                notes_map.append("Hatched purple areas are excluded (equipment or other objects removed; the ground is "
+                                 "interpolated across them).")
+            if notes_map:
+                story.append(Paragraph(" ".join(notes_map), small))
+
+        # ---------------- one page per volume
+        n3d = 0
+        if meta.include_volume_pages:
+            for i, v in enumerate(vols):
+                prog(f"Volume page: {v.name}", 0.1 + 0.8 * i / len(vols))
+                r, s = v.result, v.settings
+                # this page uses the volume's own (native) unit, plus the chosen units
+                pvl, pal = r.units["volume_label"], r.units["area_label"]
+                pkeys = [k for k in units if VOLUME_UNITS[k][0] != pvl]
+                pcols = [VOLUME_UNITS[k][0] for k in pkeys]
+                same_site = [w for w in vols if w.surface is v.surface]
+                story.append(PageBreak())
+                story.append(Paragraph(_esc(v.name), h1))
+                story.append(Paragraph((f"{_esc(v.site)} · " if multi and v.site else "")
+                                       + f"{_esc(r.base_label.replace(' (Default)', ''))} base · net "
+                                       f"{r.net:,.1f} {pvl}" + "".join(f" · {r.net_conv[k]:,.1f} {VOLUME_UNITS[k][0]}"
+                                                                       for k in pkeys), sub))
+                mp = os.path.join(tmp, f"vol{i}.png")
+                render_map(mp, v.surface, same_site, v.polygon.bounds, focus=v, units=units or ["yd3"],
+                           size=(7.0, 3.0), contours=_site_contours(v.surface))
+                imgs = [Image(mp, width=W, height=W * 3.0 / 7.0)]
+                if meta.include_3d:
+                    p3 = os.path.join(tmp, f"vol{i}_3d.png")
+                    if render_3d(p3, v.surface, v):
+                        imgs.append(Spacer(1, 4))
+                        imgs.append(Image(p3, width=W * 0.6, height=W * 0.6 * 950 / 1500))
+                        n3d += 1
+                story.append(KeepTogether(imgs))
+                res = [["Result", f"{pvl}"] + pcols]
+                res.append(["Cut (above base)", f"{r.cut:,.2f}"] + [f"{r.cut_conv[k]:,.2f}" for k in pkeys])
+                res.append(["Fill (below base)", f"{r.fill:,.2f}"] + [f"{r.fill_conv[k]:,.2f}" for k in pkeys])
+                res.append(["Net (cut − fill)", f"{r.net:,.2f}"] + [f"{r.net_conv[k]:,.2f}" for k in pkeys])
+                cw = (W - 1.6 * inch) / (len(res[0]) - 1)
+                story.append(Spacer(1, 6))
+                story.append(tbl(res, [1.6 * inch] + [cw] * (len(res[0]) - 1), right_from=1))
+                bs = r.base_stats
+                if r.base_method == "custom":
+                    base_lvl = f"{r.base_surface.constant:,.3f} {r.units['z']}"
+                else:
+                    base_lvl = (f"{bs['perimeter_z_min']:,.2f} / {bs['perimeter_z_mean']:,.2f} / "
+                                f"{bs['perimeter_z_max']:,.2f} {r.units['z']} (min / mean / max at the perimeter)")
+                det = [("2D area", f"{r.polygon_area:,.1f} {pal}"),
+                       ("Base surface", r.base_label.replace(" (Default)", "")
+                        + (" from a densified perimeter" if s.perimeter_sampling == "densified" else
+                           " from the perimeter vertices")),
+                       ("Base elevation", base_lvl),
+                       ("Perimeter fit", f"terrain − base along the perimeter: mean {r.perimeter_misfit_mean:+.3f}, "
+                                         f"RMSE {r.perimeter_misfit_rmse:.3f} {r.units['z']}"),
+                       ("Sensitivity", f"{r.volume_per_unit_base_shift:,.0f} {pvl} per 1 {r.units['z']} of base "
+                                       f"elevation error")]
+                if "plane_rmse" in bs:
+                    det.append(("Fitted plane", f"RMSE {bs['plane_rmse']:.3f} {r.units['z']}, slope "
+                                                f"{bs['plane_slope_pct']:.1f}%"))
+                if r.uncertainty_systematic is not None:
+                    det.append(("Uncertainty", f"±{r.uncertainty_systematic:,.1f} {pvl} systematic, "
+                                               f"±{r.uncertainty_random:,.2f} random (σz = {s.sigma_z:g} {r.units['z']})"))
+                det.append(("Grid", f"{r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
+                            + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
+                if getattr(r, "excluded_area", 0) > 0:
+                    det.append(("Excluded areas", f"{r.excluded_area:,.1f} {pal} "
+                                f"({100 * r.excluded_area / r.polygon_area:.1f}% of the area; equipment or other "
+                                "objects removed and the ground interpolated across them; hatched purple on the map)"))
+                if multi:
+                    det.insert(0, ("Site", f"{v.site} — {os.path.basename(v.surface.source) or 'surface'}"))
+                for wmsg in r.warnings:
+                    det.append(("Note", wmsg))
+                story.append(Spacer(1, 6))
+                story.append(tbl([list(x) for x in det], [1.35 * inch, W - 1.35 * inch], header=False))
+
+    # ---------------- accuracy assessment
+    def fmt(v, to_cm, unit, signed=True):
+        if v is None:
+            return "—"
+        sgn = "+" if signed else ""
+        return (f"{v * to_cm:{sgn}.1f} cm" if to_cm else f"{v:{sgn}.3f} {unit}")
+
+    def accuracy_section(a):
+        from .accuracy import ROLE_CONTROL, AccuracySettings, residuals, statement, statistics
+        from .units import units_from_crs
+
+        surf, pts = a["surface"], a["points"]
+        st = a.get("settings") or AccuracySettings()
+        res = residuals(surf, pts)
+        u = units_from_crs(surf.crs)
+        h_cm = u.xy_to_m * 100 if u.xy_to_m and np.isfinite(u.xy_to_m) else None
+        z_cm = u.z_to_m * 100 if u.z_to_m and np.isfinite(u.z_to_m) else None
+        stats = statistics(pts, res, st, fmt=lambda x: fmt(x, h_cm, u.xy_name, False))
+        first = not vols and a is accuracy[0]  # an accuracy-only report starts on page 1
+        out = [] if first else [PageBreak()]
+        out += [Paragraph("Accuracy assessment" + (f" — {_esc(a.get('site'))}" if len(accuracy) > 1
+                                                                  and a.get("site") else ""), h2 if first else h1)]
+        n_ctrl = stats["n_control"]
+        out.append(Paragraph(
+            f"{len(pts)} surveyed points: {len(pts) - n_ctrl} checkpoints"
+            + (f" ({stats['n_excluded']} excluded)" if stats["n_excluded"] else "")
+            + (f" and {n_ctrl} control point{'s' if n_ctrl != 1 else ''} used in processing (listed, not counted)"
+               if n_ctrl else "")
+            + ". Residuals are data minus survey: vertical from the surface elevation at each point, horizontal "
+              "from the target's position in the data.", body))
+        rows = [["Component", "Points", "RMSE", "Mean", "Std. dev.", "Min / max"]]
+        h = stats.get("horizontal")
+        if h:
+            rows.append(["Δx (east) — RMSEx", str(h["n"]), fmt(h["rmse_x"], h_cm, u.xy_name, False),
+                         fmt(h["mean_dx"], h_cm, u.xy_name), fmt(h["std_dx"], h_cm, u.xy_name, False), ""])
+            rows.append(["Δy (north) — RMSEy", str(h["n"]), fmt(h["rmse_y"], h_cm, u.xy_name, False),
+                         fmt(h["mean_dy"], h_cm, u.xy_name), fmt(h["std_dy"], h_cm, u.xy_name, False), ""])
+            survey_h = abs(h["rmse_h"] - h["rmse_h1"]) > 1e-12
+            rows.append(["Horizontal — RMSEH" + (" (data)" if survey_h else ""), str(h["n"]),
+                         fmt(h["rmse_h1"], h_cm, u.xy_name, False), "", "",
+                         f"max {fmt(h['max_dh'], h_cm, u.xy_name, False)}"])
+            if survey_h:
+                rows.append(["Horizontal — RMSEH incl. survey", str(h["n"]),
+                             fmt(h["rmse_h"], h_cm, u.xy_name, False), "", "", ""])
+        for key, tag in (("nva", "NVA (open)"), ("vva", "VVA (vegetated)")):
+            v = (stats.get("vertical") or {}).get(key)
+            if v:
+                rows.append([f"{tag} — RMSEz", str(v["n"]), fmt(v["rmse"], z_cm, u.z_name, False),
+                             fmt(v["mean"], z_cm, u.z_name), fmt(v["std"], z_cm, u.z_name, False),
+                             f"{fmt(v['min'], z_cm, u.z_name)} / {fmt(v['max'], z_cm, u.z_name)}"])
+                if abs(v["rmse_v"] - v["rmse"]) > 1e-12:
+                    rows.append([f"{tag} — RMSEV incl. survey", str(v["n"]),
+                                 fmt(v["rmse_v"], z_cm, u.z_name, False), "", "", ""])
+        t3 = stats.get("three_d")
+        if t3:
+            rows.append(["3D — RMSE3D" + (" incl. survey" if abs(t3["rmse_3d"] - t3["rmse_3d1"]) > 1e-12
+                                          else ""), str(t3["n"]), fmt(t3["rmse_3d"], h_cm, u.xy_name, False),
+                         "", "", ""])
+        out.append(tbl(rows, [2.05 * inch, 0.5 * inch] + [(W - 3.85 * inch) / 3] * 3 + [1.3 * inch], right_from=1))
+        notes = []
+        if st.survey_rmse_h or st.survey_rmse_v:
+            notes.append("RMSEH and RMSEV include the checkpoint survey accuracy (horizontal "
+                         f"{fmt(st.survey_rmse_h, h_cm, u.xy_name, False)}, vertical "
+                         f"{fmt(st.survey_rmse_v, z_cm, u.z_name, False)} RMSE), added in quadrature.")
+        if h and "nssda_95" in h:
+            notes.append(f"Legacy NSSDA horizontal accuracy at 95% confidence: {fmt(h['nssda_95'], h_cm, u.xy_name, False)}.")
+        nva = (stats.get("vertical") or {}).get("nva")
+        if nva and "nssda_95" in nva:
+            notes.append(f"Legacy NSSDA vertical accuracy at 95% confidence (NVA): "
+                         f"{fmt(nva['nssda_95'], z_cm, u.z_name, False)}.")
+        vva = (stats.get("vertical") or {}).get("vva")
+        if vva and "p95_abs" in vva:
+            notes.append(f"VVA 95th percentile |Δz|: {fmt(vva['p95_abs'], z_cm, u.z_name, False)}.")
+        for text, ok in stats.get("checks", []):
+            notes.append(("✓ " if ok else "Note: ") + text)
+        for b_ in stats.get("blunders", []):
+            notes.append("Possible blunder — " + b_)
+        for n_ in notes:
+            out.append(Paragraph(_esc(n_), small))
+        stmt = statement(stats, h_cm or 100.0, st)
+        if stmt and (h_cm or z_cm):
+            box = Table([[Paragraph(_esc(stmt), body)]], colWidths=[W])
+            box.setStyle(TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#eef3f9")),
+                                     ("BOX", (0, 0), (-1, -1), 0.6, GRID), ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                                     ("RIGHTPADDING", (0, 0), (-1, -1), 6), ("TOPPADDING", (0, 0), (-1, -1), 5),
+                                     ("BOTTOMPADDING", (0, 0), (-1, -1), 5)]))
+            out += [Spacer(1, 6), box]
+        mp = os.path.join(tmp, f"acc_{len(os.listdir(tmp))}.png")
+        render_accuracy_map(mp, surf, pts, res, size=(7.0, 3.6))
+        out += [Spacer(1, 6), Image(mp, width=W, height=W * 3.6 / 7.0)]
+        rows = [["Point", "Role", "Cover", "Δx", "Δy", "ΔH", "Δz", "Notes"]]
+        for p_, r_ in zip(pts, res):
+            role = "control" if p_.role == ROLE_CONTROL else ("excluded" if not p_.use else "check")
+            rows.append([p_.name, role, "veg." if p_.cover == "vegetated" else "open",
+                         fmt(r_.dx, h_cm, u.xy_name), fmt(r_.dy, h_cm, u.xy_name),
+                         fmt(r_.dh, h_cm, u.xy_name, False), fmt(r_.dz, z_cm, u.z_name),
+                         "; ".join(r_.flags + ([p_.note] if p_.note else []))])
+        out += [CondPageBreak(1.5 * inch), Paragraph("Checkpoint residuals", h2),
+                tbl(rows, [0.85 * inch, 0.62 * inch, 0.52 * inch] + [0.66 * inch] * 4 + [W - 4.63 * inch],
+                    right_from=3)]
+        return out
+
+    for a in accuracy:
+        prog(f"Accuracy assessment {a.get('site') or ''}", 0.9)
+        story += accuracy_section(a)
 
     # ---------------- method & notes
     prog("Writing method and notes", 0.93)
@@ -521,6 +819,16 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
         "page gives the change in volume for each unit of systematic error in the base elevation. Perimeter fit "
         "values close to zero indicate that the base meets the ground at the edge of the pile.",
     ]
+    if not vols:
+        method = []
+    if accuracy:
+        method.append(
+            "Accuracy was assessed against independently surveyed checkpoints following the ASPRS Positional "
+            "Accuracy Standards for Digital Geospatial Data, Edition 2, Version 2 (2024). Vertical residuals are the "
+            "surface elevation interpolated at each checkpoint minus its surveyed elevation; horizontal residuals "
+            "are the position of each target as found in the data (LiDAR intensity, orthophoto or hillshade) minus "
+            "its surveyed position. RMSEH = √(RMSEx² + RMSEy²). Points used as control in processing are listed "
+            "but not counted.")
     for t in method:
         story.append(Paragraph(_esc(t), body))
     if meta.notes.strip():

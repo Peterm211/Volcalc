@@ -12,7 +12,8 @@ from typing import Optional
 
 from PySide6.QtCore import QItemSelectionModel, QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QIcon, QKeySequence
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDockWidget, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog,
+                               QHBoxLayout,
                                QHeaderView, QInputDialog, QToolButton,
                                QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
                                QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
@@ -23,6 +24,7 @@ from ..io_vector import read_polygons, write_results_csv, write_results_geojson
 from .. import __version__
 from ..cache import (cache_path_for, fingerprint, fingerprints_match, load_surface_cache, read_cache_meta,
                      save_surface_cache, usable_cache)
+from ..accuracy import ROLE_CONTROL, AccuracySettings, CheckPoint, residuals
 from ..project import (PROJECT_EXT, Project, ProjectVolume, Site, changed_since_save, load_project, new_cache_key,
                        result_record,
                        save_project)
@@ -30,9 +32,17 @@ from ..surface import POINT_CLOUD_EXT, load_surface
 from ..units import DEFAULT_VOLUME_UNITS, VOLUME_UNITS, units_from_crs
 from ..volume import VolumeResult, VolumeSettings, compute_volume, write_dz_geotiff
 from . import view3d
+from .accuracy_dialog import AccuracyDialog
 from .load_dialog import PointCloudDialog
+from .home import HomePage
+from .layers import Layer, LayersPanel
 from .map_view import MapView
 from ..display import DisplaySettings, display_from_dict
+from ..contours import FORMATS as CONTOUR_FORMATS, ContourSettings, export_contours, generate as generate_contours
+from ..exclusions import ExclusionArea, apply_exclusions, raw_of, read_areas
+from .tools import ContourDialog, MeasurePanel
+from ..project_folder import (copy_files, human_size, is_project_folder, make_folder, outside_files,
+                              project_files)
 from .settings_dialog import VolumeSettingsDialog
 
 
@@ -69,6 +79,8 @@ class SiteState:
     auto_name: bool = False  # still a default name: take the surface file's name when one is loaded
     declined: bool = False  # the user chose not to locate a missing surface this session
     used: float = 0.0
+    accuracy: dict = field(default_factory=dict)  # surveyed checkpoints, marks and settings
+    exclusions: list = field(default_factory=list)  # ExclusionArea: removed from the surface and interpolated
 
     @property
     def ref_path(self) -> Optional[str]:
@@ -76,6 +88,7 @@ class SiteState:
 
 
 MAX_RECENT = 8
+TAB_HOME, TAB_MAP, TAB_3D = 0, 1, 2  # central tabs
 MAX_UNDO = 100
 KEEP_SURFACES = 3  # loaded surfaces kept in memory (the active site's + recently used); results are always kept
 
@@ -132,6 +145,7 @@ class MainWindow(QMainWindow):
         self._loading = False
         self._load_mode = "user"  # how the surface being loaded is applied: user | project | reload
         self._removed_cache_keys: set = set()
+        self.accuracy_dialog = None
         saved = QSettings("VolCalc", "VolCalc").value("volume_units", None)
         if isinstance(saved, str):
             saved = [saved] if saved else []
@@ -139,6 +153,12 @@ class MainWindow(QMainWindow):
 
         # central tabs: 2D map + 3D view
         self.tabs = QTabWidget()
+        self.home = HomePage()
+        self.home.newProject.connect(lambda: self.new_project())
+        self.home.openProject.connect(lambda p: self.open_project(p or None))
+        self.home.openSurface.connect(lambda: self.open_surface())
+        self.home.current.linkActivated.connect(lambda _l: self.tabs.setCurrentIndex(TAB_MAP))
+        self.tabs.addTab(self.home, "Home")
         self.map = MapView()
         self.tabs.addTab(self.map, "2D Map")
         self.view3d_host = QWidget()
@@ -149,7 +169,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
 
         # right dock: volumes + results
-        dock = QDockWidget("Volumes", self)
+        dock = QDockWidget("Layers && Volumes", self)
         dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
         panel = QWidget()
         pl = QVBoxLayout(panel)
@@ -222,7 +242,26 @@ class MainWindow(QMainWindow):
         self.surface_info.setStyleSheet("color:#666")
         pl.addWidget(self.surface_info)
         panel.setMinimumWidth(470)
-        dock.setWidget(panel)
+        # layers on top, the volumes of the active site below
+        self.layers = LayersPanel()
+        self.layers.toggled.connect(self._layer_toggled)
+        self.layers.activated.connect(self._layer_activated)
+        self.layers.menuRequested.connect(self._layer_menu)
+        self.layers.removeRequested.connect(self._layer_remove)
+        holder = QWidget()
+        hl = QVBoxLayout(holder)
+        hl.setContentsMargins(9, 6, 9, 0)
+        hl.addWidget(self.layers)
+        pl.setContentsMargins(9, 2, 9, 9)
+        vol_head = QLabel("<b>Volumes</b>")
+        pl.insertWidget(0, vol_head)
+        dock_body = QWidget()
+        dl = QVBoxLayout(dock_body)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(0)
+        dl.addWidget(holder)
+        dl.addWidget(panel, 1)
+        dock.setWidget(dock_body)
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
 
         # status bar
@@ -237,8 +276,37 @@ class MainWindow(QMainWindow):
         self.map.vertexMoved.connect(self._vertex_moved)
         self.map.editStarted.connect(lambda _i, label: self._checkpoint(label))
         self.map.drawingChanged.connect(self._drawing_changed)
+        self.map.symbologyChanged.connect(self._map_symbology_changed)
+        self.map.exclusionFinished.connect(self._exclusion_drawn)
+        self.map.exclusionAction.connect(self._exclusion_action)
+        self._cp_overlay = []  # checkpoints as drawn on the map, also shown in 3D
+
+        # measure tool (docked under the volumes panel, hidden until used)
+        self.measure_panel = MeasurePanel()
+        self.measure_dock = QDockWidget("Measure", self)
+        self.measure_dock.setObjectName("measure")
+        self.measure_dock.setWidget(self.measure_panel)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.measure_dock)
+        self.measure_dock.hide()
+        self.measure_dock.visibilityChanged.connect(self._measure_dock_visibility)
+        self.measure_panel.kindChosen.connect(self._measure_kind_chosen)
+        self.measure_panel.clearRequested.connect(self.map.clear_measurement)
+        self.map.measureChanged.connect(self.measure_panel.update_measure)
+        self.map.measureEnded.connect(lambda: self.measure_panel.set_kind(""))
+        self.map.measurementChanged.connect(self._refresh_layers_soon)
+        self._layers_timer = QTimer(self)
+        self._layers_timer.setSingleShot(True)
+        self._layers_timer.timeout.connect(self._refresh_layers)
+
+        # contours (project-wide settings; lines are generated per surface when shown)
+        self.contour_settings = ContourSettings()
+        self.contours_shown = False
+        self.contour_layer = False  # contours added as a layer (shown or not); removing it takes it off the list
+        self._contour_cache = None  # (surface id, settings dict, (lines, interval))
+        self.contour_dialog = None
 
         self._build_menu()
+        self._init_map_symbology()
         self._update_buttons()
         self._update_title()
         self._sync_site_combo()
@@ -246,13 +314,16 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------ menus
     def _build_menu(self):
         m = self.menuBar().addMenu("&File")
-        m.addAction(QAction("&New Project", self, shortcut=QKeySequence.New, triggered=self.new_project))
+        m.addAction(QAction("&New Project…", self, shortcut=QKeySequence.New, triggered=self.new_project))
         m.addAction(QAction("&Open Project…", self, shortcut=QKeySequence.Open, triggered=lambda: self.open_project()))
         self.recent_menu = m.addMenu("Open &Recent")
         self.recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
         m.addAction(QAction("&Save Project", self, shortcut=QKeySequence.Save, triggered=self.save_project))
         m.addAction(QAction("Save Project &As…", self, shortcut=QKeySequence("Ctrl+Shift+S"),
                             triggered=self.save_project_as))
+        gather = QAction("&Gather Data Files into Project Folder…", self, triggered=self.gather_data_files)
+        gather.setToolTip("Copy the surfaces, orthophotos and report logo the project uses into its data folder")
+        m.addAction(gather)
         self.act_cache = QAction("Save Processed Surface With Project (faster opening)", self, checkable=True)
         self.act_cache.setToolTip("Writes <project>.vccache next to the project: the gridded, gap-filled surface. "
                                   "Reopening then skips reading and processing the point cloud.")
@@ -286,7 +357,10 @@ class MainWindow(QMainWindow):
                              triggered=self.select_all_volumes))
         self._update_undo_actions()
         v = self.menuBar().addMenu("&View")
-        self.act_colour = QAction("Colour hillshade", self, checkable=True, triggered=self._redraw_surface)
+        v.addAction(QAction("&Home", self, shortcut=QKeySequence("Ctrl+Shift+H"),
+                            triggered=lambda: self.tabs.setCurrentIndex(TAB_HOME)))
+        v.addSeparator()
+        self.act_colour = QAction("Colour hillshade", self, checkable=True, triggered=self._colour_hillshade_toggled)
         v.addAction(self.act_colour)
         um = v.addMenu("Volume &Units")
         self.unit_actions = {}
@@ -299,9 +373,38 @@ class MainWindow(QMainWindow):
         um.addSeparator()
         note = um.addAction("The native unit (from the CRS) is always shown first")
         note.setEnabled(False)
+        self.act_contours = QAction("&Contours", self, checkable=True, shortcut=QKeySequence("Ctrl+Shift+C"),
+                                    triggered=self._toggle_contours)
+        self.act_contours.setToolTip("Show contour lines on the map (Tools ▸ Contours… sets the interval)")
+        v.addAction(self.act_contours)
+        self.act_show_excl = QAction("&Exclusion Areas", self, checkable=True, checked=True,
+                                     triggered=self._toggle_exclusions_shown)
+        v.addAction(self.act_show_excl)
+        v.addSeparator()
         v.addAction(QAction("Zoom to selected volumes", self, shortcut="Z", triggered=self._zoom_selected))
         v.addAction(QAction("Zoom to surface", self, shortcut="Home",
                             triggered=lambda: self.surface and self.map.zoom_to(self.surface.bounds, 0.0)))
+        tm = self.menuBar().addMenu("&Tools")
+        tm.addAction(QAction("&Accuracy Assessment (GCPs / Checkpoints)…", self, shortcut=QKeySequence("Ctrl+Shift+A"),
+                             triggered=self.open_accuracy))
+        self.act_show_cps = QAction("Show &Checkpoints on Map", self, checkable=True, checked=True,
+                                    triggered=self._toggle_checkpoints)
+        tm.addAction(self.act_show_cps)
+        tm.addSeparator()
+        self.act_measure = QAction("&Measure", self, checkable=True, shortcut="M", triggered=self._toggle_measure)
+        self.act_measure.setToolTip("Distances, areas, elevations and slopes on the surface")
+        tm.addAction(self.act_measure)
+        tm.addAction(QAction("C&ontours…", self, triggered=self.open_contours))
+        tm.addAction(QAction("Export Co&ntours…", self, triggered=lambda: self.export_contours()))
+        tm.addSeparator()
+        em = tm.addMenu("&Exclusion Areas")
+        em.addAction(QAction("&Draw Exclusion Area", self, shortcut="X", triggered=self.new_exclusion))
+        em.addAction(QAction("&Import Exclusion Areas (GeoJSON/SHP/GPKG/CSV)…", self, triggered=self.import_exclusions))
+        em.addAction(QAction("&Remove All Exclusion Areas…", self, triggered=self.remove_all_exclusions))
+        em.addSeparator()
+        self._excl_menu = em
+        self._excl_menu_fixed = len(em.actions())
+        em.aboutToShow.connect(self._rebuild_exclusion_menu)
         sm = self.menuBar().addMenu("&Site")
         site_actions = [
             QAction("&New Site…", self, shortcut=QKeySequence("Ctrl+Shift+N"), triggered=self.new_site),
@@ -335,6 +438,17 @@ class MainWindow(QMainWindow):
         vol.addAction(QAction("Compare all &base methods (selected)", self, triggered=self.compare_bases))
         vol.addSeparator()
         self._add_selected_export_menu(vol.addMenu("&Export Selected Volumes"))
+        hm = self.menuBar().addMenu("&Help")
+        a_doc = QAction("&User Guide (PDF)", self, shortcut=QKeySequence.HelpContents, triggered=self.home.open_docs)
+        a_doc.setEnabled(self.home.doc_path is not None)
+        hm.addAction(a_doc)
+        a_log = QAction("&Changelog", self, triggered=self.home.show_changelog)
+        a_log.setEnabled(self.home.changelog_path is not None)
+        hm.addAction(a_log)
+        hm.addSeparator()
+        hm.addAction(QAction("&About VolCalc", self, triggered=lambda: QMessageBox.about(
+            self, "About VolCalc", f"<b>VolCalc {__version__}</b><br>Stockpile and cut/fill volumes from LiDAR point "
+            "clouds and DEMs.<br><br>MIT License. Third-party licences: THIRD_PARTY_NOTICES.md.")))
 
     # ------------------------------------------------------------------ surface
     def open_surface(self, path=None, kwargs: Optional[dict] = None, target: str = "ask"):
@@ -415,7 +529,9 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self._loading = False
         mode, self._load_mode = self._load_mode, "user"
+        self._leave_home()
         replaced = self.surface is not None
+        surface = self._effective(surface)  # the site's exclusion areas
         self.surface = surface
         self.surface_path = os.path.abspath(path or surface.source)
         self.surface_kwargs = dict(kwargs or {})
@@ -448,6 +564,13 @@ class MainWindow(QMainWindow):
             it.result = None
         if replaced:  # earlier results belong to the previous surface: they can't be restored by undo
             self._clear_undo()
+            acc = st.accuracy
+            if any(p.get("obs_x") is not None for p in acc.get("points", [])):
+                for p in acc["points"]:  # target positions were measured in the previous surface
+                    p["obs_x"] = p["obs_y"] = None
+                    p["mark"] = ""
+                self.statusBar().showMessage("New surface: the checkpoints' target marks were cleared — mark "
+                                             "them again in Tools ▸ Accuracy Assessment.", 12000)
         pending, self._pending = self._pending, None
         if self.items:  # existing perimeters (project, or a new survey of the same site) are recomputed
             self.compute_all(quiet=True)
@@ -496,9 +619,518 @@ class MainWindow(QMainWindow):
         self.surface_info.setText(txt)
 
     def _redraw_surface(self):
+        self.map.exclusions = list(self.sites[self.active].exclusions)
         if self.surface is not None:
-            self.map.set_surface(self.surface, colour=self.act_colour.isChecked())
+            self.map.z_unit = getattr(getattr(self, "units", None), "z_name", "") or ""
+            self.map.set_surface(self.surface)
             self._set_map_items()
+        self.measure_panel.set_context(self.surface, getattr(self, "units", None))
+        self._update_contours()
+        if self.view3d is not None and self.view3d.ok:  # the 3D hillshade layer follows the 2D map
+            self.view3d.set_hillshade_colour(self.act_colour.isChecked())
+
+    # ------------------------------------------------------------------ layers panel
+    def _refresh_layers_soon(self):
+        if hasattr(self, "_layers_timer"):
+            self._layers_timer.start(0)
+
+    def _refresh_layers(self):
+        """Rebuild the layers list from the current state."""
+        from ..symbology import MAP_MODES
+
+        out = []
+        st = self.sites[self.active]
+        if self.surface is not None:
+            mode = dict(MAP_MODES).get(self.map.effective_mode(), "")
+            out.append(Layer("surface", "Surface", f"{os.path.basename(self.surface_path or '')} · {mode}",
+                             self.map.show_surface, "The point cloud or DEM; right-click for the symbology"))
+        n = len(self.items)
+        hidden = sum(1 for it in self.items if not it.visible)
+        out.append(Layer("volumes", "Volumes", f"{n}" + (f" ({hidden} hidden)" if hidden else ""),
+                         self.map.show_volumes, "All volume outlines and cut/fill on the map (each volume also has "
+                                                "its own tick in the list below)"))
+        if self.contour_layer:
+            iv = ""
+            if self.contour_settings.interval:
+                iv = f"every {self.contour_settings.interval:g} {getattr(getattr(self, 'units', None), 'z_name', '')}"
+            elif self.map.contours is not None:
+                iv = f"every {self.map.contours[1]:g} {getattr(getattr(self, 'units', None), 'z_name', '')} (auto)"
+            else:
+                iv = "automatic interval"
+            lines = f" · {len(self.map.contours[0]):,} lines" if self.map.contours is not None else ""
+            out.append(Layer("contours", "Contours", iv + lines, self.contours_shown,
+                             "Double-click for the contour settings; right-click to export or remove", removable=True))
+        if st.exclusions:
+            off = sum(1 for a in st.exclusions if not a.enabled)
+            kids = [Layer("exclusion", a.name, f"{a.polygon.area:,.1f} {getattr(getattr(self, 'units', None), 'area_label', '')}",
+                          a.enabled, "Tick: in use (the surface is interpolated across it). Right-click to rename, "
+                          "zoom to or delete it.", removable=True) for a in st.exclusions]
+            out.append(Layer("exclusions", "Exclusion areas", f"{len(st.exclusions)}" + (f" ({off} off)" if off else ""),
+                             self.map.show_exclusions, "Tick: show them on the map", removable=True, children=kids))
+        npts = len(self.accuracy_data().get("points", []))
+        if npts:
+            out.append(Layer("checkpoints", "Checkpoints", f"{npts} points", self.map.show_checkpoints,
+                             "Surveyed checkpoints / GCPs (Tools ▸ Accuracy Assessment)"))
+        if self.map.measurement is not None:
+            kind = {"measure_line": "distance", "measure_area": "area", "measure_point": "points"}[
+                self.map.measurement[0]]
+            out.append(Layer("measurement", "Measurement", kind, self.map.show_measurement,
+                             "The last measurement; remove it to clear it", removable=True))
+        self.layers.set_layers(out)
+        self.layers.btn_add.setMenu(self._layer_add_menu())
+
+    def _layer_add_menu(self) -> QMenu:
+        m = QMenu(self)
+        have = self.surface is not None
+        a = m.addAction("Contours…", self._add_contour_layer)
+        a.setEnabled(have)
+        m.addAction("Exclusion area (draw)", self.new_exclusion).setEnabled(have)
+        m.addAction("Exclusion areas from a file…", self.import_exclusions).setEnabled(have)
+        m.addAction("Measurement", lambda: self.act_measure.isChecked() or self.act_measure.trigger()).setEnabled(have)
+        m.addAction("Checkpoints (accuracy assessment)…", self.open_accuracy).setEnabled(have)
+        m.addAction("Volume (draw)", self.new_volume).setEnabled(have)
+        return m
+
+    def _add_contour_layer(self):
+        self.contour_layer = True
+        self.contours_shown = True
+        self.act_contours.setChecked(True)
+        self._update_contours()
+        self.open_contours()
+        if self.contour_dialog is not None:
+            self.contour_dialog.chk_show.setChecked(True)
+        self._set_dirty(True)
+
+    def _layer_toggled(self, key: str, k: int, on: bool):
+        if key in ("surface", "volumes", "measurement"):
+            self.map.set_layer_visible(key, on)
+        elif key == "contours":
+            self.act_contours.setChecked(on)
+            self._toggle_contours(on)
+        elif key == "exclusions" and k < 0:
+            self.act_show_excl.setChecked(on)
+            self._toggle_exclusions_shown(on)
+        elif key == "exclusions":
+            a = self.sites[self.active].exclusions[k]
+            if a.enabled != on:
+                self._exclusion_action(k, "toggle")
+        elif key == "checkpoints":
+            self.act_show_cps.setChecked(on)
+            self._toggle_checkpoints(on)
+
+    def _layer_activated(self, key: str, k: int):
+        if key == "contours":
+            self.open_contours()
+        elif key == "exclusions" and k >= 0:
+            self._zoom_to_geom(self.sites[self.active].exclusions[k].polygon)
+        elif key == "checkpoints":
+            self.open_accuracy()
+        elif key == "surface" and self.surface is not None:
+            self.map.zoom_to(self.surface.bounds, 0.0)
+
+    def _zoom_to_geom(self, geom):
+        self.tabs.setCurrentIndex(TAB_MAP)
+        self.map.zoom_to(geom.bounds, pad=0.6)
+
+    def _layer_remove(self, key: str, k: int):
+        if key == "contours":
+            self.contour_layer = False
+            self.contours_shown = False
+            self.act_contours.setChecked(False)
+            self._update_contours()
+            self._set_dirty(True)
+            self.statusBar().showMessage("Contours removed (add them again with + ▸ Contours… or View ▸ Contours).", 6000)
+        elif key == "exclusions" and k >= 0:
+            self._exclusion_action(k, "delete")
+        elif key == "exclusions":
+            self.remove_all_exclusions()
+        elif key == "measurement":
+            self.map.clear_measurement()
+            self.measure_panel.show_rows([])
+
+    def _layer_menu(self, key: str, k: int, pos):
+        from ..symbology import MAP_MODES, available_map_modes
+
+        m = QMenu(self)
+        if key == "surface":
+            sm = m.addMenu("Symbology")
+            avail = available_map_modes(self.surface)
+            for mode, label in MAP_MODES:
+                a = sm.addAction(label, lambda mode=mode: self._set_map_mode(mode))
+                a.setCheckable(True)
+                a.setChecked(self.map.effective_mode() == mode)
+                a.setEnabled(mode in avail)
+            m.addAction("Zoom to surface", lambda: self._layer_activated("surface", -1))
+            m.addAction("Change Site Surface…", lambda: self.open_surface(target="replace"))
+        elif key == "volumes":
+            m.addAction("New Volume", self.new_volume)
+            m.addAction("Compute All", self.compute_all)
+        elif key == "contours":
+            m.addAction("Contour settings…", self.open_contours)
+            m.addAction("Export contours…", lambda: self.export_contours())
+            m.addSeparator()
+            m.addAction("Remove contours", lambda: self._layer_remove("contours", -1))
+        elif key == "exclusions" and k >= 0:
+            a = self.sites[self.active].exclusions[k]
+            m.addAction("Zoom to", lambda: self._layer_activated("exclusions", k))
+            m.addAction("Turn off (keep the outline)" if a.enabled else "Turn on",
+                        lambda: self._exclusion_action(k, "toggle"))
+            m.addAction("Rename…", lambda: self._exclusion_action(k, "rename"))
+            m.addSeparator()
+            m.addAction("Delete", lambda: self._exclusion_action(k, "delete"))
+        elif key == "exclusions":
+            m.addAction("Draw Exclusion Area", self.new_exclusion)
+            m.addAction("Import Exclusion Areas…", self.import_exclusions)
+            m.addSeparator()
+            m.addAction("Remove All Exclusion Areas…", self.remove_all_exclusions)
+        elif key == "checkpoints":
+            m.addAction("Accuracy Assessment…", self.open_accuracy)
+        elif key == "measurement":
+            m.addAction("Open the Measure panel", lambda: self.act_measure.isChecked() or self.act_measure.trigger())
+            m.addAction("Remove measurement", lambda: self._layer_remove("measurement", -1))
+        if not m.isEmpty():
+            m.exec(pos)
+
+    def _set_map_mode(self, mode: str):
+        st = self.map.symbology()
+        st["mode"] = mode
+        self.map.set_symbology(st)
+        self._map_symbology_changed(self.map.symbology())
+
+    # ------------------------------------------------------------------ measure tool
+    def _toggle_measure(self, on):
+        if on:
+            self.measure_dock.show()
+            self.measure_dock.raise_()
+            if self.surface is None:
+                self.statusBar().showMessage("Open a point cloud or DEM to measure on.", 5000)
+                return
+            self.tabs.setCurrentIndex(TAB_MAP)
+            kind = self.measure_panel.current_kind() or "measure_line"
+            self.measure_panel.set_kind(kind)
+            self._measure_kind_chosen(kind)
+        else:
+            self.measure_dock.hide()
+
+    def _measure_dock_visibility(self, visible):
+        self.act_measure.blockSignals(True)
+        self.act_measure.setChecked(visible)
+        self.act_measure.blockSignals(False)
+        if not visible:  # closing the panel leaves the tool and clears the measurement
+            self.map.stop_measuring(clear=True)
+            self.measure_panel.set_kind("")
+
+    def _measure_kind_chosen(self, kind):
+        if not kind:
+            self.map.stop_measuring()
+            return
+        if self.surface is None:
+            self.measure_panel.set_kind("")
+            self.statusBar().showMessage("Open a point cloud or DEM to measure on.", 5000)
+            return
+        if self.view3d is not None and self.view3d.ok:
+            self.view3d.cancel_drawing()
+        self.tabs.setCurrentIndex(TAB_MAP)
+        self.measure_panel.set_context(self.surface, getattr(self, "units", None))
+        self.map.start_measuring(kind)
+        self.statusBar().showMessage({"measure_line": "Measure distance: click points · double-click, right-click or "
+                                                      "Enter to finish · Esc to stop",
+                                      "measure_area": "Measure area: click corners · double-click, right-click or "
+                                                      "Enter to finish · Esc to stop",
+                                      "measure_point": "Spot elevations: click points · Backspace removes the last · "
+                                                       "Enter or Esc when done"}[kind])
+
+    # ------------------------------------------------------------------ exclusion areas
+    def _effective(self, surface):
+        """The surface with the active site's (enabled) exclusion areas interpolated across."""
+        if surface is None:
+            return None
+        ex = self.sites[self.active].exclusions
+        if not any(a.enabled for a in ex):
+            return raw_of(surface)
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            return apply_exclusions(surface, ex)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _apply_exclusion_surface(self):
+        """Rebuild the working surface after the exclusion areas changed (results are not touched)."""
+        self._refresh_layers_soon()
+        st = self.sites[self.active]
+        self.map.set_exclusions(st.exclusions)
+        if self.surface is None:
+            return
+        self.surface = self._effective(self.surface)
+        st.surface = self.surface
+        self.map.set_surface(self.surface, keep_view=True)
+        self._set_map_items()
+        self.measure_panel.set_context(self.surface, getattr(self, "units", None))
+        self._update_contours()
+        self._refresh_checkpoints()
+
+    def _exclusions_changed(self, label: str, change_geom=None, before=None):
+        """After adding / removing / switching areas: new surface, then recompute the volumes they touch."""
+        self._apply_exclusion_surface()
+        if self.surface is not None:
+            for i, it in enumerate(self.items):
+                if change_geom is None or it.polygon.intersects(change_geom):
+                    self.compute(i, refresh=False, errors=[])
+        self._set_dirty(True)
+        self._refresh_all()
+        self.statusBar().showMessage(label, 5000)
+
+    def new_exclusion(self):
+        if self.surface is None:
+            QMessageBox.information(self, "No surface", "Open a point cloud or DEM first.")
+            return
+        if self.view3d is not None and self.view3d.ok:
+            self.view3d.cancel_drawing()
+        self.tabs.setCurrentIndex(TAB_MAP)
+        self.map.start_drawing("exclusion")
+        self.statusBar().showMessage("Exclusion area: click around the vehicle or object, a little outside it · "
+                                     "double-click / right-click / Enter to finish · Esc cancels")
+
+    def _next_exclusion_name(self):
+        names = {a.name for a in self.sites[self.active].exclusions}
+        n = 1
+        while f"Exclusion {n}" in names:
+            n += 1
+        return f"Exclusion {n}"
+
+    def _exclusion_drawn(self, pts):
+        poly = Polygon(pts)
+        if not poly.is_valid:
+            import shapely
+
+            poly = shapely.make_valid(poly)
+            if poly.geom_type != "Polygon":
+                poly = max(shapely.get_parts(poly), key=lambda g: g.area)
+        if poly.is_empty or poly.area <= 0:
+            return
+        self._checkpoint("Add exclusion area")
+        area = ExclusionArea(self._next_exclusion_name(), poly)
+        self.sites[self.active].exclusions.append(area)
+        self._exclusions_changed(f"{area.name} added: the surface inside it is interpolated from the ground around it.",
+                                 poly)
+
+    def _exclusion_action(self, k: int, action: str):
+        ex = self.sites[self.active].exclusions
+        if not 0 <= k < len(ex):
+            return
+        a = ex[k]
+        if action == "rename":
+            name, ok = QInputDialog.getText(self, "Rename exclusion area", "Name:", text=a.name)
+            if ok and name.strip() and name.strip() != a.name:
+                self._checkpoint("Rename exclusion area")
+                a.name = name.strip()
+                self.map.set_exclusions(ex)
+                self._set_dirty(True)
+                self._refresh_layers_soon()
+            return
+        if action == "toggle":
+            self._checkpoint("Turn exclusion area " + ("off" if a.enabled else "on"))
+            ex[k] = replace(a, enabled=not a.enabled)
+            self._exclusions_changed(f"{a.name} turned {'off' if a.enabled else 'on'}.", a.polygon)
+        elif action == "delete":
+            self._checkpoint("Delete exclusion area")
+            del ex[k]
+            self._exclusions_changed(f"{a.name} deleted.", a.polygon)
+
+    def import_exclusions(self):
+        if self.surface is None:
+            QMessageBox.information(self, "No surface", "Open a point cloud or DEM first.")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Import exclusion areas", self._last_dir(),
+                                              "Vector (*.geojson *.json *.shp *.gpkg *.csv);;All files (*)")
+        if not path:
+            return
+        try:
+            areas = read_areas(path, crs=self.surface.crs)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Import failed", f"Could not read {path}:\n{e}")
+            return
+        if not areas:
+            QMessageBox.information(self, "Import", "No polygons found in the file.")
+            return
+        self._checkpoint("Import exclusion areas")
+        ex = self.sites[self.active].exclusions
+        names = {a.name for a in ex}
+        for a in areas:
+            base, n = a.name, 2
+            while a.name in names:
+                a.name = f"{base} ({n})"
+                n += 1
+            names.add(a.name)
+            ex.append(a)
+        from shapely.ops import unary_union
+
+        self._exclusions_changed(f"Imported {len(areas)} exclusion area(s).", unary_union([a.polygon for a in areas]))
+
+    def remove_all_exclusions(self):
+        ex = self.sites[self.active].exclusions
+        if not ex:
+            self.statusBar().showMessage("This site has no exclusion areas.", 4000)
+            return
+        if QMessageBox.question(self, "Remove exclusion areas",
+                                f"Remove all {len(ex)} exclusion areas of this site? (Ctrl+Z undoes it.)") \
+                != QMessageBox.Yes:
+            return
+        self._checkpoint("Remove exclusion areas")
+        from shapely.ops import unary_union
+
+        geom = unary_union([a.polygon for a in ex])
+        ex.clear()
+        self._exclusions_changed("Exclusion areas removed.", geom)
+
+    def _rebuild_exclusion_menu(self):
+        em = self._excl_menu
+        for act in em.actions()[self._excl_menu_fixed:]:
+            em.removeAction(act)
+        ex = self.sites[self.active].exclusions
+        if not ex:
+            em.addAction("(no exclusion areas on this site)").setEnabled(False)
+            return
+        for k, a in enumerate(ex):
+            act = em.addAction(f"{a.name}  ({a.polygon.area:,.1f} {getattr(getattr(self, 'units', None), 'area_label', '')})")
+            act.setCheckable(True)
+            act.setChecked(a.enabled)
+            act.setToolTip("Tick to use the area; right-click it on the map to rename or delete it")
+            act.triggered.connect(lambda _on, k=k: self._exclusion_action(k, "toggle"))
+
+    def _toggle_exclusions_shown(self, on):
+        self.map.show_exclusions = bool(on)
+        self.map.refresh()
+        self._refresh_layers_soon()
+
+    # ------------------------------------------------------------------ contours
+    def _toggle_contours(self, on):
+        self.contours_shown = bool(on)
+        if on:
+            self.contour_layer = True
+        self._update_contours()
+        if self.project_path or self.items:
+            self._set_dirty(True)
+
+    def _contour_lines(self, settings=None):
+        """(lines, interval) for the current surface, cached."""
+        settings = settings or self.contour_settings
+        if self.surface is None:
+            return [], 0.0
+        key = json.dumps(settings.to_dict(), sort_keys=True)
+        c = self._contour_cache
+        if c is not None and c[0] is self.surface and c[1] == key:
+            return c[2]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            res = generate_contours(self.surface, settings)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._contour_cache = (self.surface, key, res)
+        return res
+
+    def _update_contours(self):
+        self._refresh_layers_soon()
+        if not self.contours_shown or self.surface is None:
+            self.map.set_contours(None, False)
+            return
+        try:
+            lines, iv = self._contour_lines()
+        except ValueError as e:
+            self.statusBar().showMessage(f"Contours: {e}", 8000)
+            self.map.set_contours(None, False)
+            return
+        self.map.set_contours((lines, iv, self.contour_settings), True)
+        zn = getattr(getattr(self, "units", None), "z_name", "")
+        auto = " (automatic)" if not self.contour_settings.interval else ""
+        self.statusBar().showMessage(f"Contours every {iv:g} {zn}{auto}: {len(lines):,} lines", 5000)
+        if self.contour_dialog is not None and self.contour_dialog.isVisible():
+            self.contour_dialog.set_info(f"Shown: every {iv:g} {zn}{auto}, {len(lines):,} lines.")
+
+    def open_contours(self):
+        if self.contour_dialog is None:
+            zn = getattr(getattr(self, "units", None), "z_name", "")
+            self.contour_dialog = ContourDialog(self.contour_settings, self.contours_shown or True, zn, self)
+            self.contour_dialog.applied.connect(self._contours_applied)
+            self.contour_dialog.exportRequested.connect(lambda st: self.export_contours(st))
+        self.contour_dialog.show()
+        self.contour_dialog.raise_()
+        if self.surface is None:
+            self.contour_dialog.set_info("Open a surface to make contours.")
+
+    def _contours_applied(self, settings, show):
+        changed = settings.to_dict() != self.contour_settings.to_dict() or show != self.contours_shown
+        self.contour_settings = settings
+        self.contours_shown = show
+        self.contour_layer = True
+        self.act_contours.setChecked(show)
+        self._update_contours()
+        if not show and self.surface is not None and self.contour_dialog is not None:
+            try:
+                lines, iv = self._contour_lines()
+                self.contour_dialog.set_info(f"Every {iv:g}: {len(lines):,} lines (not shown on the map).")
+            except ValueError as e:
+                self.contour_dialog.set_info(str(e))
+        if changed and (self.project_path or self.items):
+            self._set_dirty(True)
+
+    def export_contours(self, settings=None):
+        if self.surface is None:
+            QMessageBox.information(self, "No surface", "Open a point cloud or DEM first.")
+            return
+        settings = settings or self.contour_settings
+        filters = ";;".join(f"{label} (*{ext})" for label, ext in CONTOUR_FORMATS.values())
+        stem = self.sites[self.active].name or "site"
+        path, flt = QFileDialog.getSaveFileName(self, "Export contours",
+                                                os.path.join(self._out_dir("exports"), f"{_safe_name(stem)}_contours.dxf"),
+                                                filters)
+        if not path:
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in [e for _l, e in CONTOUR_FORMATS.values()]:
+            ext = next(e for label, e in CONTOUR_FORMATS.values() if flt.startswith(label))
+            path += ext
+        try:
+            lines, iv = self._contour_lines(settings)
+            info = export_contours(path, lines, iv, self.surface.crs, labels=settings.labels,
+                                   z_unit=getattr(getattr(self, 'units', None), "z_name", ""))
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.warning(self, "Export failed", f"Could not export contours:\n{e}")
+            return
+        self.statusBar().showMessage(f"Exported {info['lines']:,} contour lines (every {iv:g}) to {path}", 8000)
+
+    # ------------------------------------------------------------------ 2D map symbology
+    def _init_map_symbology(self):
+        """Start with the last-used map symbology."""
+        try:
+            st = json.loads(QSettings("VolCalc", "VolCalc").value("map_style", "{}"))
+        except (TypeError, ValueError):
+            st = {}
+        self.map.set_symbology(st)
+        self._sync_colour_action()
+
+    def _sync_colour_action(self):
+        mode = self.map.symbology()["mode"]
+        if mode in ("hillshade", "hillshade_colour"):
+            self.act_colour.blockSignals(True)
+            self.act_colour.setChecked(mode == "hillshade_colour")
+            self.act_colour.blockSignals(False)
+
+    def _colour_hillshade_toggled(self, on):
+        """View ▸ Colour hillshade: show the (grey or colour) hillshade on the map; the 3D hillshade follows."""
+        st = self.map.symbology()
+        st["mode"] = "hillshade_colour" if on else "hillshade"
+        self.map.set_symbology(st)
+        self._map_symbology_changed(self.map.symbology())
+
+    def _map_symbology_changed(self, style: dict):
+        self._sync_colour_action()
+        self._refresh_layers_soon()
+        QSettings("VolCalc", "VolCalc").setValue("map_style", json.dumps(style))
+        if self.view3d is not None and self.view3d.ok:
+            self.view3d.set_hillshade_colour(self.act_colour.isChecked())
+        if self.project_path or self.items:
+            self._set_dirty(True)
 
     # ------------------------------------------------------------------ sites
     def _unique_site_name(self, name: str, skip: int = -1) -> str:
@@ -613,10 +1245,79 @@ class MainWindow(QMainWindow):
         self._after_site_change()
 
     def _after_site_change(self):
+        self.map.set_exclusions(self.sites[self.active].exclusions)
+        self._refresh_layers_soon()
         self._evict_surfaces()
         self._sync_site_combo()
         self._update_title()
         self._update_buttons()
+        if self.accuracy_dialog is not None and self.accuracy_dialog.isVisible():
+            self.accuracy_dialog.reload()
+        else:
+            self._refresh_checkpoints()
+
+    # ------------------------------------------------------------------ accuracy assessment
+    def open_accuracy(self):
+        if self.surface is None:
+            QMessageBox.information(self, "Accuracy assessment", "Open this site's surface first.")
+            return
+        if self.accuracy_dialog is None:
+            self.accuracy_dialog = AccuracyDialog(self)
+        else:
+            self.accuracy_dialog.reload()
+        self.accuracy_dialog.show()
+        self.accuracy_dialog.raise_()
+        self.accuracy_dialog.activateWindow()
+
+    def accuracy_data(self) -> dict:
+        return self.sites[self.active].accuracy
+
+    def set_accuracy_data(self, d: dict):
+        self.sites[self.active].accuracy = d
+        self._set_dirty(True)
+
+    def _toggle_checkpoints(self, on):
+        self.map.show_checkpoints = bool(on)
+        self.map.refresh()
+        self._refresh_layers_soon()
+
+    def _refresh_checkpoints(self):
+        d = self.accuracy_data()
+        pts = [CheckPoint.from_dict(p) for p in d.get("points", [])]
+        res = residuals(self.surface, pts) if (self.surface is not None and pts) else [None] * len(pts)
+        self.update_checkpoint_overlay(pts, res)
+
+    def update_checkpoint_overlay(self, pts, res):
+        """Checkpoints on the map: triangles coloured by |Δz| (green / amber / red against the vertical target,
+        or 5 and 10 cm without one); control points as grey squares."""
+        st = AccuracySettings.from_dict(self.accuracy_data().get("settings"))
+        z_to_m = getattr(getattr(self, "units", None), "z_to_m", 1.0) or 1.0
+        good = st.target_v or 0.05 / z_to_m
+        cps = []
+        for p, r in zip(pts, res):
+            if p.role == ROLE_CONTROL:
+                colour = "#9aa3ad"
+            elif r is None or r.dz is None:
+                colour = "#ffd400"
+            elif abs(r.dz) <= good:
+                colour = "#2ecc71"
+            elif abs(r.dz) <= 2 * good:
+                colour = "#f39c12"
+            else:
+                colour = "#e74c3c"
+            label = p.name
+            if p.role != ROLE_CONTROL and r is not None and r.dz is not None:
+                zn = getattr(getattr(self, "units", None), "z_name", "") or ""
+                label += (f"  Δz {r.dz * z_to_m * 100:+.1f} cm" if abs(z_to_m - 1.0) < 1e-9
+                          else f"  Δz {r.dz:+.3f} {zn}")
+            z = p.z if p.z is not None else (r.z_surface if r is not None else None)
+            cps.append({"x": p.x, "y": p.y, "z": z, "name": p.name, "label": label, "colour": colour,
+                        "control": p.role == ROLE_CONTROL})
+        self.map.set_checkpoints(cps)
+        self._cp_overlay = cps
+        self._refresh_layers_soon()
+        if self.view3d is not None and self.view3d.ok:
+            self.view3d.set_checkpoints(cps)
 
     def _apply_site_view(self, v: dict):
         if "map_xlim" in v and "map_ylim" in v and self.surface is not None:
@@ -743,10 +1444,12 @@ class MainWindow(QMainWindow):
         if self.surface is None:
             QMessageBox.information(self, "No surface", "Open a point cloud or DEM first.")
             return
-        if self.tabs.currentIndex() == 1 and self.view3d is not None and self.view3d.ok:
+        if self.tabs.currentIndex() == TAB_3D and self.view3d is not None and self.view3d.ok:
             self.view3d.start_drawing()
             return
-        self.tabs.setCurrentIndex(0)
+        self.tabs.setCurrentIndex(TAB_MAP)
+        if self.map.measuring:
+            self.measure_panel.set_kind("")
         self.map.start_drawing()
         self.statusBar().showMessage("Click to add vertices · double-click / right-click / Enter to finish · "
                                      "Backspace undo · Esc cancel")
@@ -1059,9 +1762,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ display
     def _refresh_all(self):
+        self._refresh_layers_soon()
+        n = len(self.items)
+        if self.site_combo.count() > self.active and not self.site_combo.itemText(self.active).endswith(
+                f"({n} volume{'s' if n != 1 else ''})"):
+            self._sync_site_combo()  # volume count in the site list
         self._set_map_items()
         self._show_result(self.list.currentRow())
-        if self.tabs.currentIndex() == 1:
+        if self.tabs.currentIndex() == TAB_3D:
             self._update_3d()
         else:
             self._3d_ready = False
@@ -1141,12 +1849,31 @@ class MainWindow(QMainWindow):
             b = [self.items[r].polygon.bounds for r in rows]
             bounds = (min(x[0] for x in b), min(x[1] for x in b), max(x[2] for x in b), max(x[3] for x in b))
             self.map.zoom_to(bounds)
-            if self.tabs.currentIndex() == 1 and self.view3d is not None and self.view3d.ok:
+            if self.tabs.currentIndex() == TAB_3D and self.view3d is not None and self.view3d.ok:
                 self.view3d.reset_view(bounds)
 
     def _tab_changed(self, idx):
-        if idx == 1:
+        if idx == TAB_3D:
             self._update_3d()
+        elif idx == TAB_HOME:
+            self._refresh_home()
+
+    def _refresh_home(self):
+        self.home.refresh()
+        if self.project_path:
+            n = sum(len(st.items) for st in self.sites)
+            self.home.set_current(f"Current project: <b>{os.path.splitext(os.path.basename(self.project_path))[0]}"
+                                  f"</b> — {len(self.sites)} site{'s' if len(self.sites) != 1 else ''}, {n} volume"
+                                  f"{'s' if n != 1 else ''} · <a href='#map'>back to the map</a>")
+        elif self.surface is not None:
+            self.home.set_current(f"Open: <b>{os.path.basename(self.surface_path or '')}</b> (not saved as a project "
+                                  "yet) · <a href='#map'>back to the map</a>")
+        else:
+            self.home.set_current("")
+
+    def _leave_home(self):
+        if self.tabs.currentIndex() == TAB_HOME:
+            self.tabs.setCurrentIndex(TAB_MAP)
 
     def _ensure_3d(self):
         if self.view3d is None:
@@ -1158,7 +1885,27 @@ class MainWindow(QMainWindow):
             if self.view3d.ok and self._view3d_state:
                 self.view3d.chk_lock.setChecked(bool(self._view3d_state.get("tilt_locked", True)))
                 self.view3d.spin_tilt.setValue(int(self._view3d_state.get("tilt", view3d.DEFAULT_TILT)))
+            if self.view3d.ok:
+                self.view3d.set_style((self._view3d_state or {}).get("style3d") or self._saved_3d_style())
+                self.view3d.set_hillshade_colour(self.act_colour.isChecked())
+                self.view3d.set_checkpoints(self._cp_overlay)
+                self.view3d.styleChanged.connect(self._style3d_changed)
         return self.view3d
+
+    def _saved_3d_style(self) -> dict:
+        try:
+            return json.loads(QSettings("VolCalc", "VolCalc").value("style3d", "{}"))
+        except (TypeError, ValueError):
+            return {}
+
+    def _style3d_changed(self, style: dict):
+        """Remember the 3D display style (also the default for new projects) and mark the project changed."""
+        QSettings("VolCalc", "VolCalc").setValue("style3d", json.dumps(style))
+        if self._view3d_state is None:
+            self._view3d_state = {}
+        self._view3d_state["style3d"] = style
+        if self.project_path or self.items:
+            self._set_dirty(True)
 
     def _update_3d(self):
         if self.surface is None:
@@ -1182,7 +1929,8 @@ class MainWindow(QMainWindow):
     # place), so undo/redo restores instantly without recomputing.
     def _snapshot(self):
         return ([(it.name, it.polygon, replace(it.settings), replace(it.display), it.visible, it.result,
-                  it.last_result) for it in self.items], self.list.currentRow())
+                  it.last_result) for it in self.items], self.list.currentRow(),
+                [replace(a) for a in self.sites[self.active].exclusions])
 
     def _checkpoint(self, label: str):
         self._undo.append((label, self._snapshot()))
@@ -1204,7 +1952,11 @@ class MainWindow(QMainWindow):
         self.act_redo.setText(f"&Redo {self._redo[-1][0]}" if self._redo else "&Redo")
 
     def _restore(self, snap):
-        state, sel = snap
+        state, sel = snap[:2]
+        st_ = self.sites[self.active]
+        if len(snap) > 2 and [a.to_dict() for a in snap[2]] != [a.to_dict() for a in st_.exclusions]:
+            st_.exclusions = [replace(a) for a in snap[2]]
+            self._apply_exclusion_surface()  # the snapshot's results were computed with these areas
         self._clear_volumes()
         for name, poly, st, disp, vis, res, last in state:
             self._add_item(VolumeItem(name, poly, replace(st), replace(disp), res, vis, last), compute=False,
@@ -1274,6 +2026,15 @@ class MainWindow(QMainWindow):
         site = f" — {self.sites[self.active].name}" if len(getattr(self, "sites", [])) > 1 else ""
         self.setWindowTitle(f"{name}{' *' if self.dirty else ''}{site} — VolCalc")
 
+    def _out_dir(self, kind: str) -> str:
+        """Default folder for exports ("exports") and PDF reports ("reports"): the project folder's own
+        subfolder when the project has one."""
+        if self.project_path:
+            d = os.path.join(os.path.dirname(self.project_path), kind)
+            if os.path.isdir(d):
+                return d
+        return self._last_dir()
+
     def _last_dir(self) -> str:
         if self.project_path:
             return os.path.dirname(self.project_path)
@@ -1312,11 +2073,34 @@ class MainWindow(QMainWindow):
     def new_project(self):
         if not self._maybe_save():
             return
+        from .project_dialog import ProjectDialog
+
+        self._stash()
+        carried = [st for st in self.sites if st.surface is not None and st.surface_path == self.surface_path][:1]
+        name = (os.path.splitext(os.path.basename(self.surface_path))[0] if self.surface_path else "") or "New project"
+        dlg = ProjectDialog("new", name, self._default_project_location(),
+                            project_files(carried) if self.surface_path else [], **self._folder_prefs(),
+                            save_cache=self.act_cache.isChecked(), parent=self)
+        res = dlg.exec()
+        if res == QDialog.Rejected:
+            return
+        self._start_new_project()
+        self._leave_home()
+        if res == QDialog.Accepted:
+            dlg.files = self._data_files()
+            self._save_with_dialog(dlg)
+
+    def _start_new_project(self):
         self.report_meta = None
+        self.contour_layer = self.contours_shown = False  # a new project starts without contours
+        self.act_contours.setChecked(False)
+        self._update_contours()
         self._clear_undo()
         self._clear_volumes()
         self.project_path = None
         stem = os.path.splitext(os.path.basename(self.surface_path))[0] if self.surface_path else ""
+        had_exclusions = self.surface is not None and raw_of(self.surface) is not self.surface
+        self.surface = raw_of(self.surface) if self.surface is not None else None  # a new project has no exclusions
         st = SiteState(stem or "Site 1", surface=self.surface, surface_path=self.surface_path,
                        surface_kwargs=dict(self.surface_kwargs), surface_fp=self.surface_fp,
                        auto_name=self.surface is None, used=time.monotonic())
@@ -1324,37 +2108,60 @@ class MainWindow(QMainWindow):
         self._undo, self._redo = st.undo, st.redo
         self._update_undo_actions()
         self._set_dirty(False)
+        if had_exclusions:
+            self._redraw_surface()
         self._refresh_all()
         self._after_site_change()
         self.statusBar().showMessage("New project — the current surface stays loaded.", 6000)
 
     def _collect_view(self) -> dict:
         """Project-wide view settings (each site keeps its own map extent and selection)."""
-        v = {"colour_hillshade": self.act_colour.isChecked(), "volume_units": list(self.volume_units),
-             "report": self.report_meta, "tab": self.tabs.currentIndex()}
+        v = {"colour_hillshade": self.act_colour.isChecked(), "map_style": self.map.symbology(),
+             "contours": dict(self.contour_settings.to_dict(), show=self.contours_shown, layer=self.contour_layer),
+             "volume_units": list(self.volume_units),
+             "report": self.report_meta, "tab": 1 if self.tabs.currentIndex() == TAB_3D else 0}
         if self.view3d is not None and self.view3d.ok:
             v["tilt_locked"] = self.view3d.chk_lock.isChecked()
             v["tilt"] = self.view3d.spin_tilt.value()
+            v["style3d"] = self.view3d.style()
         elif self._view3d_state:
             v.update(self._view3d_state)
         return v
 
     def _apply_view(self, v: dict):
-        if v.get("colour_hillshade") is not None and v["colour_hillshade"] != self.act_colour.isChecked():
+        if isinstance(v.get("map_style"), dict):
+            self.map.set_symbology(v["map_style"])
+            self._sync_colour_action()
+            self.act_colour.setChecked(bool(v.get("colour_hillshade", self.act_colour.isChecked())))
+        elif v.get("colour_hillshade") is not None:  # projects from before 0.7: only the hillshade colour
+            st = self.map.symbology()
+            st["mode"] = "hillshade_colour" if v["colour_hillshade"] else "hillshade"
+            self.map.set_symbology(st)
             self.act_colour.setChecked(bool(v["colour_hillshade"]))
-            self._redraw_surface()
+        if self.view3d is not None and self.view3d.ok:
+            self.view3d.set_hillshade_colour(self.act_colour.isChecked())
         self._apply_site_view(v)
-        if "tilt" in v or "tilt_locked" in v:
+        if "tilt" in v or "tilt_locked" in v or "style3d" in v:
             self._view3d_state = {"tilt": v.get("tilt", view3d.DEFAULT_TILT), "tilt_locked": v.get("tilt_locked", True)}
+            if isinstance(v.get("style3d"), dict):
+                self._view3d_state["style3d"] = v["style3d"]
             if self.view3d is not None and self.view3d.ok:
                 self.view3d.chk_lock.setChecked(bool(self._view3d_state["tilt_locked"]))
                 self.view3d.spin_tilt.setValue(int(self._view3d_state["tilt"]))
+                if "style3d" in self._view3d_state:
+                    self.view3d.set_style(self._view3d_state["style3d"])
+        if isinstance(v.get("contours"), dict):
+            self.contour_settings = ContourSettings.from_dict(v["contours"])
+            self.contours_shown = bool(v["contours"].get("show", False))
+            self.contour_layer = bool(v["contours"].get("layer", self.contours_shown))
+            self.act_contours.setChecked(self.contours_shown)
+            self._update_contours()
         if isinstance(v.get("report"), dict):
             self.report_meta = v["report"]
         if isinstance(v.get("volume_units"), list):
             self._set_units([k for k in v["volume_units"] if k in VOLUME_UNITS], remember=False)
-        if v.get("tab") in (0, 1):
-            self.tabs.setCurrentIndex(v["tab"])
+        if v.get("tab") in (0, 1):  # 0 = 2D map, 1 = 3D view
+            self.tabs.setCurrentIndex(TAB_MAP + v["tab"])
 
     def save_project(self) -> bool:
         if not self.project_path:
@@ -1362,13 +2169,146 @@ class MainWindow(QMainWindow):
         return self._write_project(self.project_path)
 
     def save_project_as(self) -> bool:
-        start = self.project_path or os.path.join(self._last_dir(), "volumes" + PROJECT_EXT)
-        path, _ = QFileDialog.getSaveFileName(self, "Save project", start, f"VolCalc project (*{PROJECT_EXT})")
-        if not path:
+        from .project_dialog import ProjectDialog
+
+        self._stash()
+        dlg = ProjectDialog("save", self._default_project_name(), self._default_project_location(),
+                            self._data_files(), **self._folder_prefs(), save_cache=self.act_cache.isChecked(),
+                            parent=self)
+        if dlg.exec() != QDialog.Accepted:
             return False
-        if not path.lower().endswith(PROJECT_EXT):
-            path += PROJECT_EXT
+        return self._save_with_dialog(dlg)
+
+    # ------------------------------------------------------------------ project folders
+    def _default_project_name(self) -> str:
+        if self.project_path:
+            return os.path.splitext(os.path.basename(self.project_path))[0]
+        st = self.sites[self.active]
+        return st.name if not st.auto_name else "New project"
+
+    def _default_project_location(self) -> str:
+        """Where a project (folder) is created: beside the current project's folder, else the last folder used."""
+        if self.project_path:
+            d = os.path.dirname(self.project_path)
+            return os.path.dirname(d) if is_project_folder(self.project_path) else d
+        last = QSettings("VolCalc", "VolCalc").value("project_location", "")
+        if last and os.path.isdir(last):
+            return last
+        return self._last_dir() or os.path.expanduser("~")
+
+    def _folder_prefs(self) -> dict:
+        qs = QSettings("VolCalc", "VolCalc")
+        on = lambda key: qs.value(key, True) not in (False, "false", "0", 0)  # noqa: E731
+        return {"make_folder": on("make_project_folder"), "copy_data": on("copy_project_data")}
+
+    def _data_files(self, sites=None) -> list:
+        return project_files(sites if sites is not None else self.sites, self.report_meta)
+
+    def _save_with_dialog(self, dlg) -> bool:
+        """Create the project folder, copy the data files into it if asked, then save the project there."""
+        qs = QSettings("VolCalc", "VolCalc")
+        qs.setValue("make_project_folder", dlg.make_folder())
+        if dlg.make_folder():
+            qs.setValue("copy_project_data", dlg.chk_copy.isChecked())
+        self.act_cache.setChecked(dlg.save_cache())
+        path = dlg.project_path()
+        try:
+            if dlg.make_folder():
+                make_folder(os.path.dirname(os.path.dirname(path)), os.path.basename(os.path.dirname(path)))
+            else:
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError as e:
+            QMessageBox.critical(self, "Save failed", f"Could not create {os.path.dirname(path)}:\n{e}")
+            return False
+        qs.setValue("project_location", os.path.dirname(os.path.dirname(path)) if dlg.make_folder()
+                    else os.path.dirname(path))
+        if dlg.copy_data() and not self._gather(dlg.files, os.path.dirname(path)):
+            return False
         return self._write_project(path)
+
+    def _gather(self, files, folder: str) -> bool:
+        """Copy data files into <folder>/data (with a progress dialog) and point the project at the copies."""
+        from PySide6.QtWidgets import QProgressDialog
+
+        todo = outside_files(files, folder)
+        if not todo:
+            return True
+        size = sum(f.size for f in todo)
+        dlg = QProgressDialog(f"Copying {len(todo)} data file(s), {human_size(size)}…", "Cancel", 0, 1000, self)
+        dlg.setWindowTitle("Project folder")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(300)
+
+        def prog(msg, frac):
+            dlg.setLabelText(msg)
+            dlg.setValue(int(frac * 1000))
+            QApplication.processEvents()
+            return not dlg.wasCanceled()
+
+        try:
+            mapping = copy_files(todo, folder, progress=prog)
+        except InterruptedError:
+            dlg.close()
+            QMessageBox.information(self, "Project folder", "Copying was cancelled; the project was not saved.")
+            return False
+        except OSError as e:
+            dlg.close()
+            QMessageBox.critical(self, "Project folder", f"Could not copy the data files:\n{e}")
+            return False
+        dlg.close()
+        self._relink(mapping)
+        return True
+
+    def _relink(self, mapping: dict):
+        """Point the sites, checkpoint orthophotos and the report logo at copied files."""
+        if not mapping:
+            return
+        key = {os.path.normcase(os.path.abspath(k)): v for k, v in mapping.items()}
+
+        def new(p):
+            return key.get(os.path.normcase(os.path.abspath(p))) if p else None
+
+        self._stash()
+        for st in self.sites:
+            np_ = new(st.surface_path) or (new(st.unresolved) if st.unresolved else None)
+            if np_:
+                st.surface_path, st.unresolved = np_, None
+                st.surface_fp = fingerprint(np_, st.surface_kwargs) if st.surface_fp is not None else None
+            if new(st.accuracy.get("ortho")):
+                st.accuracy = dict(st.accuracy, ortho=new(st.accuracy["ortho"]))
+        st = self.sites[self.active]
+        self.surface_path, self.surface_fp = st.surface_path, st.surface_fp
+        self._unresolved_surface = st.unresolved
+        if self.report_meta and new(self.report_meta.get("logo_path")):
+            self.report_meta = dict(self.report_meta, logo_path=new(self.report_meta["logo_path"]))
+            QSettings("VolCalc", "VolCalc").setValue("report_logo", self.report_meta["logo_path"])
+        if self.accuracy_dialog is not None and self.accuracy_dialog.isVisible():
+            self.accuracy_dialog.reload()
+        self._show_surface_info()
+
+    def gather_data_files(self):
+        """File ▸ Gather Data Files into Project Folder…"""
+        if not self.project_path or not is_project_folder(self.project_path):
+            if QMessageBox.question(self, "Gather data files",
+                                    "This project has no project folder yet. Save it with Save Project As and "
+                                    "“Create a project folder” to gather its files.\n\nOpen Save Project As now?") \
+                    == QMessageBox.Yes:
+                self.save_project_as()
+            return
+        self._stash()
+        folder = os.path.dirname(self.project_path)
+        todo = outside_files(self._data_files(), folder)
+        if not todo:
+            QMessageBox.information(self, "Gather data files", "All of the project's data files are already in its "
+                                                                "folder.")
+            return
+        names = "\n".join(f"• {os.path.basename(f.path)} ({f.label.lower()}, {human_size(f.size)})" for f in todo)
+        if QMessageBox.question(self, "Gather data files",
+                                f"Copy these into {os.path.join(folder, 'data')}?\n\n{names}\n\nThe originals "
+                                "stay where they are.") != QMessageBox.Yes:
+            return
+        if self._gather(todo, folder):
+            self._write_project(self.project_path)
 
     def _write_project(self, path: str) -> bool:
         self._stash()
@@ -1382,7 +2322,8 @@ class MainWindow(QMainWindow):
             crs = st.surface.crs.to_wkt() if st.surface is not None and st.surface.crs else st.crs_wkt
             # the reference is kept even if the file is missing
             sites.append(Site(name=st.name, surface_path=st.ref_path, surface_kwargs=st.surface_kwargs, crs_wkt=crs,
-                              volumes=vols, view=dict(st.view), notes=st.notes, cache_key=st.cache_key))
+                              volumes=vols, view=dict(st.view), notes=st.notes, cache_key=st.cache_key,
+                              accuracy=st.accuracy, exclusions=list(st.exclusions)))
         proj = Project(sites=sites, view=self._collect_view(), active_site=self.active)
         old_path = self.project_path
         try:
@@ -1412,7 +2353,13 @@ class MainWindow(QMainWindow):
         self.project_path = os.path.abspath(path)
         self._add_recent(self.project_path)
         self._set_dirty(False)
-        self.statusBar().showMessage(f"Saved {self.project_path}", 6000)
+        msg = f"Saved {self.project_path}"
+        if is_project_folder(self.project_path):
+            out = outside_files(self._data_files(), os.path.dirname(self.project_path))
+            if out:
+                msg += (f" — {len(out)} data file(s) are outside the project folder (File ▸ Gather Data Files "
+                        "into Project Folder…)")
+        self.statusBar().showMessage(msg, 10000)
         return True
 
     def _write_cache(self, project_path: str, st: SiteState):
@@ -1424,7 +2371,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Saving processed surface ({st.name})…")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            size = save_surface_cache(cp, st.surface, st.surface_fp)
+            size = save_surface_cache(cp, raw_of(st.surface), st.surface_fp)  # without exclusion areas
             self.statusBar().showMessage(f"Saved processed surface ({size / 1e6:,.0f} MB)", 6000)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "Cache not saved", f"The project was saved, but the processed surface "
@@ -1456,7 +2403,7 @@ class MainWindow(QMainWindow):
         for s_ in proj.sites:
             st = SiteState(s_.name, cache_key=s_.cache_key, surface_path=s_.surface_path,
                            surface_kwargs=dict(s_.surface_kwargs), crs_wkt=s_.crs_wkt, view=dict(s_.view),
-                           notes=s_.notes)
+                           notes=s_.notes, accuracy=dict(s_.accuracy), exclusions=list(s_.exclusions))
             st.unresolved = s_.surface_stored_path if s_.surface_path is None else None
             st.items = [VolumeItem(v.name, v.polygon, v.settings, display_from_dict(v.display), None, v.visible,
                                    v.last_result) for v in s_.volumes]
@@ -1472,6 +2419,7 @@ class MainWindow(QMainWindow):
             self.sites.append(st)
         if not self.sites:
             self.sites = [SiteState("Site 1", auto_name=True)]
+        self._leave_home()
         self._apply_view(proj.view)  # project-wide: units, report details, tab, 3D tilt
         self._set_dirty(False)
         self._activate(proj.active_site if 0 <= proj.active_site < len(self.sites) else 0, stash=False)
@@ -1485,6 +2433,8 @@ class MainWindow(QMainWindow):
     def _add_recent(self, path: str):
         rec = [p for p in self._recent() if os.path.normcase(p) != os.path.normcase(path)]
         QSettings("VolCalc", "VolCalc").setValue("recent_projects", [path] + rec[:MAX_RECENT - 1])
+        if hasattr(self, "home"):
+            self.home.refresh()
 
     def _rebuild_recent_menu(self):
         self.recent_menu.clear()
@@ -1545,6 +2495,8 @@ class MainWindow(QMainWindow):
             return False
         finally:
             self.progress.setVisible(False)
+        if any(a.enabled for a in st.exclusions):
+            st.surface = apply_exclusions(st.surface, st.exclusions)
         st.used = time.monotonic()
         return True
 
@@ -1610,7 +2562,9 @@ class MainWindow(QMainWindow):
         from .report_dialog import ReportDialog
 
         multi = len(self.sites) > 1
-        if not any(it.result is not None for it in self.items) and not (multi and self._n_all_sites()):
+        self._stash()
+        n_cp = sum(len(st.accuracy.get("points", [])) for st in self.sites)
+        if not any(it.result is not None for it in self.items) and not (multi and self._n_all_sites()) and not n_cp:
             QMessageBox.information(self, "Nothing to report", "Compute at least one volume first.")
             return
         qs = QSettings("VolCalc", "VolCalc")
@@ -1620,7 +2574,11 @@ class MainWindow(QMainWindow):
         meta.organization = meta.organization or qs.value("report_organization", "") or ""
         meta.logo_path = meta.logo_path or qs.value("report_logo", "") or ""
         dlg = ReportDialog(meta, scope=self._default_scope(scope), n_selected=len(self._export_items("selected")),
-                           n_sites=len(self.sites), parent=self)
+                           n_sites=len(self.sites), n_checkpoints=n_cp if multi else
+                           len(self.accuracy_data().get("points", [])),
+                           contour_settings=self.contour_settings.to_dict(),
+                           contour_text=(f"every {self.contour_settings.interval:g} {getattr(getattr(self, 'units', None), 'z_name', '')}"
+                                         if self.contour_settings.interval else "automatic interval"), parent=self)
         if dlg.exec() != ReportDialog.Accepted:
             return
         meta, scope = dlg.values()
@@ -1642,11 +2600,22 @@ class MainWindow(QMainWindow):
                       for st, items in groups for it in items]
         else:
             chosen = self._export_items(scope)
-        if not chosen:
+        accuracy = []
+        if meta.include_accuracy:
+            for st in (self.sites if scope == "all_sites" else [self.sites[self.active]]):
+                pts = st.accuracy.get("points") or []
+                if not pts:
+                    continue
+                if st.surface is None and not self._load_surface_sync(st):
+                    continue
+                accuracy.append({"site": st.name if multi else "", "surface": st.surface,
+                                 "points": [CheckPoint.from_dict(p) for p in pts],
+                                 "settings": AccuracySettings.from_dict(st.accuracy.get("settings"))})
+        if not chosen and not accuracy:
             QMessageBox.information(self, "Nothing to report", "No computed volumes match that choice.")
             return
-        base = self._export_base(scope, "volume_report")
-        path, _ = QFileDialog.getSaveFileName(self, "Save PDF report", os.path.join(self._last_dir(), base + ".pdf"),
+        base = self._export_base(scope, "volume_report" if chosen else "accuracy_report")
+        path, _ = QFileDialog.getSaveFileName(self, "Save PDF report", os.path.join(self._out_dir("reports"), base + ".pdf"),
                                               "PDF (*.pdf)")
         if not path:
             return
@@ -1660,7 +2629,10 @@ class MainWindow(QMainWindow):
             QApplication.processEvents()
 
         try:
-            info = build_report(path, self.surface, chosen, meta, units=self.volume_units, progress=prog)
+            if not chosen and meta.title == ReportMeta().title:
+                meta.title = "Positional Accuracy Report"
+            info = build_report(path, self.surface, chosen, meta, units=self.volume_units, progress=prog,
+                                accuracy=accuracy)
             if scope == "all_sites":
                 self._evict_surfaces()
         except Exception as e:  # noqa: BLE001
@@ -1705,7 +2677,7 @@ class MainWindow(QMainWindow):
             return
         label, ext = FORMATS[v["format"]]
         base = self._export_base(v["scope"], "volumes")
-        path, _ = QFileDialog.getSaveFileName(self, f"Export {label}", os.path.join(self._last_dir(), base + ext),
+        path, _ = QFileDialog.getSaveFileName(self, f"Export {label}", os.path.join(self._out_dir("exports"), base + ext),
                                               f"{label} (*{ext})")
         if not path:
             return
@@ -1769,7 +2741,7 @@ class MainWindow(QMainWindow):
         filt = {"csv": "CSV (*.csv)", "geojson": "GeoJSON (*.geojson)", "json": "JSON (*.json)",
                 "tif": "GeoTIFF (*.tif)"}[kind]
         path, _ = QFileDialog.getSaveFileName(self, "Export", os.path.join(
-            self._last_dir(), f"{self._export_base(scope, 'volumes')}.{kind}"), filt)
+            self._out_dir("exports"), f"{self._export_base(scope, 'volumes')}.{kind}"), filt)
         if not path:
             return
         def to_dict(it, site=None):
@@ -1824,7 +2796,7 @@ def run_app(path: Optional[str] = None, screenshot: Optional[str] = None):
     w.show()
     if screenshot:
         w._surface_loaded(load_surface(path))
-        w.tabs.setCurrentIndex(1)
+        w.tabs.setCurrentIndex(TAB_3D)
 
         def _grab():
             if w.view3d is not None and w.view3d.ok:
@@ -1832,7 +2804,7 @@ def run_app(path: Optional[str] = None, screenshot: Optional[str] = None):
             else:
                 with open(os.path.splitext(screenshot)[0] + "_3d.txt", "w") as f:
                     f.write(view3d.LAST_ERROR + "\n" + view3d.diagnostics())
-            w.tabs.setCurrentIndex(0)
+            w.tabs.setCurrentIndex(TAB_MAP)
             app.processEvents()
             w.grab().save(screenshot)
             app.quit()

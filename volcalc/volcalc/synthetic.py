@@ -129,3 +129,54 @@ def main(out_dir: str, density: float = 8.0, noise: float = 0.05):
 
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "sample_data")
+
+
+# ---------------------------------------------------------------------- accuracy test site
+ACC_SHIFT = (0.03, -0.02, 0.04)  # the point cloud is offset from the survey by this much (dx, dy, dz in m)
+
+
+def accuracy_site(out_dir: str, density: float = 250.0, seed: int = 7):
+    """A 50 x 50 m LiDAR scene (EPSG:32613, metres) with 12 bright 0.6 m survey targets in the intensity,
+    shifted from the 'survey' by ACC_SHIFT, plus a surveyed point file in P,N,E,Z,D order. GCP3 is marked
+    as control (used in processing). Returns (laz path, points path)."""
+    import laspy
+    from pyproj import CRS
+
+    os.makedirs(out_dir, exist_ok=True)
+    rng = np.random.default_rng(seed)
+    x0, y0, size = 430000.0, 4340000.0, 50.0
+
+    def ground(x, y):
+        return 200 + 0.03 * (x - x0) + 0.01 * (y - y0) + 0.4 * np.sin((x - x0) / 9.0)
+
+    targets = [(f"GCP{k + 1}", x0 + 6 + (k % 4) * 12.5 + rng.uniform(-1, 1), y0 + 8 + (k // 4) * 16 + rng.uniform(-1, 1))
+               for k in range(12)]
+    n = int(density * size * size)
+    x = rng.uniform(x0, x0 + size, n)
+    y = rng.uniform(y0, y0 + size, n)
+    z = ground(x, y) + rng.normal(0, 0.015, n)
+    inten = rng.normal(400, 60, n)
+    for _name, tx, ty in targets:  # bright squares, rotated a little
+        a = rng.uniform(0, np.pi / 2)
+        u = (x - tx) * np.cos(a) + (y - ty) * np.sin(a)
+        v = -(x - tx) * np.sin(a) + (y - ty) * np.cos(a)
+        inside = (np.abs(u) <= 0.3) & (np.abs(v) <= 0.3)
+        inten[inside] = rng.normal(2400, 150, inside.sum())
+    dx, dy, dz = ACC_SHIFT
+    hdr = laspy.LasHeader(point_format=1, version="1.4")
+    hdr.scales = np.array([0.001, 0.001, 0.001])
+    hdr.offsets = np.array([x0, y0, 200.0])
+    hdr.add_crs(CRS.from_epsg(32613))
+    las = laspy.LasData(hdr)
+    las.x, las.y, las.z = x + dx, y + dy, z + dz
+    las.classification = np.full(n, 2, np.uint8)
+    las.intensity = np.clip(inten, 0, 65535).astype(np.uint16)
+    laz = os.path.join(out_dir, "accuracy_site.laz")
+    las.write(laz)
+    pts = os.path.join(out_dir, "accuracy_points.csv")
+    with open(pts, "w") as f:  # P,N,E,Z,D with survey noise of about 1 cm
+        for k, (name, tx, ty) in enumerate(targets):
+            desc = "GCP control" if k == 2 else "checkpoint"
+            f.write(f"{name},{ty + rng.normal(0, 0.007):.3f},{tx + rng.normal(0, 0.007):.3f},"
+                    f"{float(ground(tx, ty)) + rng.normal(0, 0.01):.3f},{desc}\n")
+    return laz, pts

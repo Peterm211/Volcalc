@@ -81,6 +81,8 @@ class Site:
     view: dict = field(default_factory=dict)  # map extent, selected volume
     notes: str = ""
     cache_key: str = ""  # names this site's processed-surface cache ("" = <project>.vccache)
+    accuracy: dict = field(default_factory=dict)  # checkpoints, marks and settings (see volcalc.accuracy)
+    exclusions: list = field(default_factory=list)  # ExclusionArea: equipment etc. removed from the surface
 
 
 _SITE_FIELDS = ("surface_path", "surface_stored_path", "surface_kwargs", "crs_wkt", "volumes")
@@ -152,7 +154,9 @@ def save_project(path: str, project: Project) -> None:
         "saved": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "volcalc_version": _version(),
         "sites": [{"name": st.name, "cache_key": st.cache_key, "surface": _surface_doc(st, proj_dir),
-                   "volumes": _volumes_doc(st.volumes), "view": st.view, "notes": st.notes}
+                   "volumes": _volumes_doc(st.volumes), "view": st.view, "notes": st.notes,
+                   **({"accuracy": st.accuracy} if st.accuracy else {}),
+                   **({"exclusions": [a.to_dict() for a in st.exclusions]} if st.exclusions else {})}
                   for st in project.sites],
         "active_site": int(project.active_site) if 0 <= project.active_site < len(project.sites) else 0,
         "view": project.view,
@@ -208,7 +212,7 @@ def load_project(path: str) -> Project:
 
 def _load_site(sd: dict, proj_dir: str, index: int) -> Site:
     st = Site(name=str(sd.get("name") or f"Site {index + 1}").strip() or f"Site {index + 1}",
-              view=dict(sd.get("view") or {}), notes=sd.get("notes", ""),
+              view=dict(sd.get("view") or {}), notes=sd.get("notes", ""), accuracy=dict(sd.get("accuracy") or {}),
               cache_key=_safe_key(sd.get("cache_key", "" if index == 0 else f"site{index + 1}")))
     surf = sd.get("surface")
     if surf:
@@ -223,6 +227,13 @@ def _load_site(sd: dict, proj_dir: str, index: int) -> Site:
             # same file name next to the project (e.g. folder copied to another machine)
             candidates.append(os.path.join(proj_dir, os.path.basename(surf["path"])))
         st.surface_path = next((c for c in candidates if os.path.exists(c)), None)
+    from .exclusions import ExclusionArea
+
+    for d in sd.get("exclusions") or []:
+        try:
+            st.exclusions.append(ExclusionArea.from_dict(d))
+        except (KeyError, TypeError, ValueError):
+            pass  # a damaged entry in a hand-edited file
     for i, v in enumerate(sd.get("volumes") or []):
         st.volumes.append(ProjectVolume(
             name=str(v.get("name") or f"Volume {i + 1}"),
@@ -260,6 +271,6 @@ def changed_since_save(vol: ProjectVolume, r, rel_tol: float = 1e-4) -> Optional
     if not old or r is None:
         return None
     a, b = float(old.get("net", 0.0)), float(r.net)
-    if abs(a - b) > rel_tol * max(abs(a), abs(b), 1e-9):
+    if abs(a - b) > max(rel_tol * max(abs(a), abs(b)), 1e-3):  # near-zero volumes: ignore numerical noise
         return f"{vol.name}: net was {a:,.1f}, now {b:,.1f} {r.units['volume_label']}"
     return None
