@@ -102,6 +102,19 @@ Opening anything switches to the map. Come back with the **Home** tab or **View 
   - **Saving:** areas belong to the site and are saved with the project. The processed-surface cache keeps the surface as loaded, so areas can be changed at any time.
   - **Command line:** `volcalc compute … --exclude areas.geojson`. `volcalc report` applies each site's saved areas.
 
+### Tonnage, uncertainty and cross-sections
+
+- **Tonnage** (**Volume ▸ Material & Density…**, `Ctrl+M`, or right-click the volume list; also the **Material** tab of Volume Settings): pick a material preset (sand, gravel, crushed stone, topsoil, road salt, asphalt millings, coal, compost, mulch, wood chips…) or type one, and enter the bulk density in t/m³, US ton/yd³, lb/ft³ or kg/m³. Tonnage = net volume × density, shown in tonnes or US tons (**View ▸ Mass Unit**) in the results, the selection total, the report and the exports. Presets are typical loose densities; a measured density is better.
+- **Volume uncertainty:** every volume gets a ± (1σ and 95 %) from the site's vertical accuracy, the RMSEV of the open-terrain checkpoints in the **Accuracy Assessment** (or a σz set per volume in Volume Settings ▸ Advanced).
+  - **Surface term** = σz × area (the whole surface off by σz; a conservative upper bound).
+  - **Base-fit term** = perimeter misfit RMSE × area, for Triangulated and Fit Plane bases.
+  - Total = √(surface² + base²); a site total adds the surface terms (one shared σz) and combines the base terms in quadrature. It updates as checkpoints are marked.
+- **Cross-sections** (**Tools ▸ Cross-Sections**, `Ctrl+Shift+X`; draw with **Tools ▸ Draw Cross-Section**, `S`): click points along a line on the map and double-click. The panel under the map shows the profile of the surface and the base of every volume the line crosses, with cut and fill shaded, and the cross-sectional cut and fill areas.
+  - Hover over the profile to read chainage, elevation and cut/fill depth; a dot follows on the map.
+  - Vertical exaggeration: fit, or a fixed ratio. Export the profile as CSV or PNG.
+  - Sections are named A–A′, B–B′…, can be renamed or deleted (panel or Layers list), are saved per site and follow undo. The PDF report's **Cross-sections** option adds a map of the lines and every profile.
+- **Command line:** `volcalc compute … --density 1.4ton/yd3 --material Gravel --sigma-z 0.03`; `volcalc profile site.tif --line "x1,y1 x2,y2" --polygons piles.geojson --out-csv a.csv --out-png a.png`. `volcalc report` uses each site's saved densities, checkpoints and sections.
+
 ### Accuracy assessment (GCPs / checkpoints)
 
 **Tools ▸ Accuracy Assessment** (`Ctrl+Shift+A`) tests the active site's surface against surveyed points, vertically and horizontally, following the ASPRS Positional Accuracy Standards for Digital Geospatial Data, Edition 2, Version 2 (2024).

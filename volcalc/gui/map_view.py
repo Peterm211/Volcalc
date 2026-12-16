@@ -243,11 +243,13 @@ class MapView(QWidget):
     measureChanged = Signal(str, object, bool)  # kind, (N, 2) points, finished?
     measureEnded = Signal()  # the measure tool was left (Esc)
     measurementChanged = Signal()  # a measurement was added to or removed from the map (layers panel)
+    sectionFinished = Signal(object)  # (N, 2) ndarray: a new cross-section line
 
     # what a click sequence draws: a volume perimeter, an exclusion area, or a measurement
     DRAW_KINDS = {"volume": ("#ffd400", True, 3), "exclusion": ("#c77dff", True, 3),
                   "measure_line": ("#4fd1ff", False, 2), "measure_area": ("#4fd1ff", True, 3),
-                  "measure_point": ("#4fd1ff", False, 1)}  # colour, closed?, minimum points
+                  "measure_point": ("#4fd1ff", False, 1),
+                  "section": ("#ff9f43", False, 2)}  # colour, closed?, minimum points
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -302,6 +304,10 @@ class MapView(QWidget):
         self.show_surface = True  # layers panel ticks
         self.show_volumes = True
         self.show_measurement = True
+        self.sections = []  # Section list (cross-section lines)
+        self.show_sections = True
+        self.current_section = -1  # highlighted in the map
+        self._section_marker = None  # where the profile's cursor is
         self.contours = None  # (lines, interval, ContourSettings) shown when show_contours
         self.show_contours = False
         self._contour_lod = None
@@ -694,6 +700,8 @@ class MapView(QWidget):
         if self.measurement is not None and self.show_measurement and not (
                 self.drawing and self.draw_kind.startswith("measure") and self.draft):
             self._overlay_artists += self._measure_artists(*self.measurement)
+        if self.show_sections and self.sections:
+            self._overlay_artists += self._section_artists()
         if self.show_checkpoints and self.checkpoints:
             cps = self.checkpoints
             sc = pg.ScatterPlotItem([c["x"] for c in cps], [c["y"] for c in cps], size=11,
@@ -904,9 +912,9 @@ class MapView(QWidget):
         self.refresh()
 
     def set_layer_visible(self, key: str, on: bool):
-        """Layers panel: show or hide the surface image, all volumes, or the measurement."""
+        """Layers panel: show or hide the surface image, all volumes, the measurement or the sections."""
         setattr(self, {"surface": "show_surface", "volumes": "show_volumes",
-                       "measurement": "show_measurement"}[key], bool(on))
+                       "measurement": "show_measurement", "sections": "show_sections"}[key], bool(on))
         if key == "surface":
             self._img_key = None
             self._update_lod()
@@ -915,6 +923,45 @@ class MapView(QWidget):
     def set_checkpoints(self, cps: list):
         self.checkpoints = list(cps)
         self.refresh()
+
+    # ------------------------------------------------------------------ cross-sections
+    def set_sections(self, sections: list, current: int = -1):
+        self.sections = list(sections)
+        self.current_section = current
+        self.refresh()
+
+    def _section_artists(self) -> list:
+        out = []
+        for k, sec in enumerate(self.sections):
+            xy = sec.xy
+            if len(xy) < 2:
+                continue
+            cur = k == self.current_section
+            colour = self.DRAW_KINDS["section"][0]
+            under = self._add(pg.PlotCurveItem(xy[:, 0], xy[:, 1], pen=pg.mkPen("black", width=4.5 if cur else 3.2)),
+                              9.5)
+            ln = self._add(pg.PlotCurveItem(xy[:, 0], xy[:, 1], pen=pg.mkPen(colour, width=2.6 if cur else 1.6,
+                                                                            style=Qt.SolidLine if cur else Qt.DashLine)),
+                           9.6)
+            out += [under, ln]
+            a, b = sec.end_labels()
+            for lab, (x, y), (dx, dy) in ((a, xy[0], xy[0] - xy[1]), (b, xy[-1], xy[-1] - xy[-2])):
+                n = math.hypot(dx, dy) or 1.0
+                # just beyond the end of the line, away from it
+                anchor = (0.5 - 0.65 * dx / n, 0.5 + 0.65 * dy / n)
+                out.append(self._text(lab, x, y, colour="#ffffff", anchor=anchor, pt=9, bold=True,
+                                      fill=pg.mkBrush(170, 90, 20, 220) if cur else pg.mkBrush(0, 0, 0, 170), z=12))
+        return out
+
+    def set_section_marker(self, xy):
+        """The profile's cursor position on the map (None to hide it). One item, moved — no redraw of the rest."""
+        if self._section_marker is None:
+            self._section_marker = self._add(pg.ScatterPlotItem(size=12, symbol="o", brush=pg.mkBrush("#ff9f43"),
+                                                                pen=pg.mkPen("black", width=1.5)), 14)
+        if xy is None:
+            self._section_marker.setData([], [])
+        else:
+            self._section_marker.setData([xy[0]], [xy[1]])
 
     # ------------------------------------------------------------------ drawing
     def start_drawing(self, kind: str = "volume"):
@@ -971,6 +1018,8 @@ class MapView(QWidget):
         self.drawingChanged.emit(False)
         if kind == "exclusion":
             self.exclusionFinished.emit(pts)
+        elif kind == "section":
+            self.sectionFinished.emit(pts)
         else:
             self.polygonFinished.emit(pts)
 

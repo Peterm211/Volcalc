@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QLineEdit,
                                QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QRadioButton,
                                QSlider, QTabWidget, QVBoxLayout, QWidget)
 
 from ..base import BASE_LABELS, BaseMethod
+from ..materials import DENSITY_UNITS, MATERIAL_DENSITY, MATERIALS, from_t_per_m3, to_t_per_m3
 from ..display import DisplaySettings  # noqa: F401 (re-exported)
 from ..volume import VolumeSettings
 
@@ -43,6 +44,85 @@ def _slider(value: int) -> QSlider:
     s.setRange(0, 100)
     s.setValue(value)
     return s
+
+
+class MaterialWidget(QWidget):
+    """Material name (a preset or typed) and bulk density, in a chosen density unit."""
+
+    def __init__(self, material: str = "", density=None, parent=None):
+        super().__init__(parent)
+        f = QFormLayout(self)
+        f.setContentsMargins(0, 0, 0, 0)
+        self.material = QComboBox()
+        self.material.setEditable(True)
+        self.material.setInsertPolicy(QComboBox.NoInsert)
+        self.material.addItem("", None)
+        for name, d in MATERIALS:
+            self.material.addItem(name, d)
+        self.material.lineEdit().setPlaceholderText("none — or pick a material, or type a name")
+        self.material.setEditText(material or "")
+        row = QHBoxLayout()
+        self.density = QDoubleSpinBox()
+        self.density.setDecimals(3)
+        self.density.setRange(0, 100000)
+        self.density.setSpecialValueText("none (no tonnage)")
+        self.unit = QComboBox()
+        for k, (label, _f) in DENSITY_UNITS.items():
+            self.unit.addItem(label, k)
+        unit = QSettings("VolCalc", "VolCalc").value("density_unit", "t/m3")
+        self.unit.setCurrentIndex(max(0, self.unit.findData(unit)))
+        self._unit = self.unit.currentData()
+        row.addWidget(self.density, 1)
+        row.addWidget(self.unit)
+        f.addRow("Material", self.material)
+        f.addRow("Bulk density", row)
+        self.set_density(density)
+        note = QLabel("Tonnage = net volume × bulk density. The presets are typical loose densities; a measured "
+                      "density (e.g. from weigh-scale tickets) is better.")
+        note.setWordWrap(True)
+        note.setStyleSheet("color:#666")
+        f.addRow(note)
+        self.material.activated.connect(self._preset)
+        self.unit.currentIndexChanged.connect(self._unit_changed)
+
+    def set_density(self, t_per_m3):
+        self.density.setValue(from_t_per_m3(t_per_m3, self._unit) if t_per_m3 else 0.0)
+
+    def _preset(self, *_):
+        d = MATERIAL_DENSITY.get(self.material.currentText().strip())
+        if d:
+            self.set_density(d)
+
+    def _unit_changed(self, *_):
+        t = to_t_per_m3(self.density.value(), self._unit) if self.density.value() else None
+        self._unit = self.unit.currentData()
+        QSettings("VolCalc", "VolCalc").setValue("density_unit", self._unit)
+        self.set_density(t)
+
+    def values(self):
+        """(material name, density in t/m³ or None)."""
+        d = self.density.value()
+        return self.material.currentText().strip(), (to_t_per_m3(d, self._unit) if d else None)
+
+
+class MaterialDialog(QDialog):
+    """Material and density for several volumes at once."""
+
+    def __init__(self, n: int, material: str = "", density=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Material & Density")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(f"For the {n} selected volume{'s' if n != 1 else ''}:"))
+        self.w = MaterialWidget(material, density, self)
+        lay.addWidget(self.w)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(460, 200)
+
+    def values(self):
+        return self.w.values()
 
 
 class VolumeSettingsDialog(QDialog):
@@ -88,6 +168,14 @@ class VolumeSettingsDialog(QDialog):
         self.custom_z.setEnabled(settings.base == BaseMethod.CUSTOM)
         bl.addStretch(1)
         tabs.addTab(base_tab, "Base Surface")
+
+        # ---- Material tab
+        mat_tab = QWidget()
+        ml = QVBoxLayout(mat_tab)
+        self.material = MaterialWidget(settings.material, settings.density)
+        ml.addWidget(self.material)
+        ml.addStretch(1)
+        tabs.addTab(mat_tab, "Material")
 
         # ---- Display tab
         disp_tab = QWidget()
@@ -144,7 +232,9 @@ class VolumeSettingsDialog(QDialog):
         self.sigma = QDoubleSpinBox()
         self.sigma.setRange(0, 100)
         self.sigma.setDecimals(3)
-        self.sigma.setSpecialValueText("off")
+        self.sigma.setSpecialValueText("from the accuracy assessment")
+        self.sigma.setToolTip("Vertical accuracy (1σ) used for the volume uncertainty. Leave it at the lowest value to "
+                              "use the site's RMSEV from Tools ▸ Accuracy Assessment.")
         self.sigma.setValue(settings.sigma_z or 0)
         al.addRow("Base sampled from", self.perimeter)
         al.addRow(f"Perimeter spacing [{xy_unit_label}]", self.spacing)
@@ -185,7 +275,8 @@ class VolumeSettingsDialog(QDialog):
                     perimeter_sampling=self.perimeter.currentData(), densify_spacing=self.spacing.value(),
                     vertex_z_radius=self.radius.value(), vertex_z_source=self.zsrc.currentData(),
                     fill_voids=self.fill.isChecked(), sigma_z=self.sigma.value() or None,
-                    z_unit=self.zunit.currentData())
+                    z_unit=self.zunit.currentData(), material=self.material.values()[0],
+                    density=self.material.values()[1])
         d = DisplaySettings(self.vertex_color.color(), self.vertex_radius.value(), self.line_color.color(),
                             self.line_width.value(), self.show_base.isChecked(), self.base_color.color(),
                             self.base_shader.currentText(), self.show_terrain.isChecked(),

@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+.venv-build/
+
+# PyInstaller output
+build/
+.build-cache/
+dist/
+
+# Generated test data (recreate with: python tests/make_synthetic.py sample_data)
+sample_data/
+
+# Your own work: projects, caches, survey data and outputs
+*.vcproj
+*.vccache
+*.las
+*.laz
+*.tif
+*.tiff
+*.dxf
+*.kml
+*.gpkg
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -26,7 +26,9 @@ class VolumeSettings:
     vertex_z_source: str = "surface"
     vertex_z_radius: float = 0.0  # >0 -> median of terrain within radius (robust to edge noise)
     fill_voids: bool = True
-    sigma_z: Optional[float] = None  # vertical accuracy (1-sigma, native z units) for uncertainty
+    sigma_z: Optional[float] = None  # vertical accuracy (1-sigma, native z units); None = the site's (accuracy assessment)
+    material: str = ""  # stockpiled material (for the report)
+    density: Optional[float] = None  # bulk density, t/m³ (tonnage = net volume x density)
     z_unit: Optional[str] = None  # override vertical unit: 'm', 'ft', 'usft'
 
     def __post_init__(self):
@@ -59,6 +61,10 @@ class VolumeResult:
     net_conv: dict
     warnings: list = field(default_factory=list)
     excluded_area: float = 0.0  # part of the polygon inside exclusion areas (surface interpolated there)
+    material: str = ""
+    density: Optional[float] = None  # t/m³
+    tonnage: Optional[float] = None  # metric tonnes of the net volume (None without a density)
+    uncertainty: Optional[dict] = None  # see set_uncertainty()
     # rasters (not serialised)
     dz: Optional[np.ndarray] = field(default=None, repr=False)
     terrain: Optional[np.ndarray] = field(default=None, repr=False)
@@ -70,6 +76,49 @@ class VolumeResult:
     def to_dict(self) -> dict:
         skip = {"dz", "terrain", "base_grid", "coverage", "transform", "base_surface"}
         return {k: getattr(self, k) for k in self.__dataclass_fields__ if k not in skip}
+
+    def to_m3(self, v_native: float) -> float:
+        u = self.units
+        return v_native * u["xy_to_m"] ** 2 * u["z_to_m"]
+
+    def set_uncertainty(self, sigma_z: Optional[float], source: str = "") -> None:
+        """Volume uncertainty (1σ) from a vertical accuracy σz (native z units):
+
+        - surface: σz x area — the whole surface off by σz. Conservative: errors that vary across the pile
+          partly cancel, and with a base built from the perimeter a uniform offset moves the base too.
+        - base: (perimeter misfit RMSE) x area for bases that follow the ground at the toe (triangulated, best
+          fit plane): how far the ground along the perimeter departs from the base surface.
+        total = √(surface² + base²); 95 % = 1.96 x total."""
+        if not sigma_z or not math.isfinite(sigma_z) or sigma_z <= 0:
+            self.uncertainty = None
+            self.uncertainty_systematic = self.uncertainty_random = None
+            return
+        a = self.integrated_area
+        surf = sigma_z * a
+        mis = self.perimeter_misfit_rmse
+        base_sigma = mis if self.base_method in ("triangulated", "fit_plane") and mis is not None and \
+            math.isfinite(mis) else 0.0
+        base = base_sigma * a
+        tot = math.hypot(surf, base)
+        cells_rand = self.uncertainty_random
+        if self.coverage is not None and self.cells:
+            frac = self.coverage[self.coverage > 0]
+            cells_rand = float(sigma_z * (self.cell_size ** 2) * math.sqrt((frac ** 2).sum()))
+        self.uncertainty_systematic, self.uncertainty_random = surf, cells_rand
+        self.uncertainty = {
+            "sigma_z": float(sigma_z), "source": source, "surface": surf, "base": base, "base_sigma": base_sigma,
+            "total": tot, "total_95": 1.96 * tot,
+            "pct": 100.0 * tot / abs(self.net) if self.net else None,
+            "tonnage": (self.to_m3(tot) * self.density) if self.density else None,
+        }
+
+    def set_density(self, density: Optional[float], material: str = "") -> None:
+        self.density = float(density) if density else None
+        self.material = material or ""
+        self.tonnage = self.to_m3(self.net) * self.density if self.density else None
+        if self.uncertainty:
+            self.uncertainty["tonnage"] = self.to_m3(self.uncertainty["total"]) * self.density if self.density \
+                else None
 
     def summary(self, units=DEFAULT_VOLUME_UNITS) -> str:
         u = self.units
@@ -87,8 +136,15 @@ class VolumeResult:
             f"  Perimeter misfit (terrain-base): mean {self.perimeter_misfit_mean:+.3f}, RMSE {self.perimeter_misfit_rmse:.3f} {u['z']}",
             f"  Sensitivity: {self.volume_per_unit_base_shift:,.1f} {vl} per 1 {u['z']} of base shift",
         ]
-        if self.uncertainty_systematic is not None:
-            lines.append(f"  Uncertainty (σz): ±{self.uncertainty_systematic:,.2f} systematic, ±{self.uncertainty_random:,.2f} random {vl}")
+        if self.tonnage is not None:
+            lines.append(f"  Tonnage (net): {self.tonnage:,.1f} t   ({self.tonnage / 0.90718474:,.1f} US tons)  "
+                         f"at {self.density:g} t/m³" + (f" ({self.material})" if self.material else ""))
+        if self.uncertainty:
+            un = self.uncertainty
+            lines.append(f"  Uncertainty: ±{un['total']:,.2f} {vl} (1σ), ±{un['total_95']:,.2f} (95%)"
+                         + (f" = ±{un['pct']:.1f}%" if un["pct"] is not None else "")
+                         + f"   [σz {un['sigma_z']:g} {u['z']}" + (f" from {un['source']}" if un["source"] else "")
+                         + f"; surface ±{un['surface']:,.2f}, base ±{un['base']:,.2f}]")
         if u.get("z_assumed"):
             lines.append(f"  (vertical unit assumed = {u['z']}; override with z_unit)")
         if self.void_area > 0:
@@ -138,7 +194,10 @@ def perimeter_samples(poly: Polygon, surf: Surface, settings: VolumeSettings) ->
 
 
 def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[VolumeSettings] = None,
-                   name: str = "Volume") -> VolumeResult:
+                   name: str = "Volume", site_sigma_z: Optional[float] = None,
+                   sigma_source: str = "accuracy assessment") -> VolumeResult:
+    """Volume of `polygon` over `surface`. Uncertainty uses settings.sigma_z, else site_sigma_z (e.g. the
+    site's RMSEV from the accuracy assessment); tonnage uses settings.density."""
     settings = settings or VolumeSettings()
     warnings: list[str] = []
     if not polygon.is_valid:
@@ -203,9 +262,6 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
     mis_rmse = float(np.sqrt(np.mean(mis**2))) if mis.size else float("nan")
 
     unc_sys = unc_rand = None
-    if settings.sigma_z:
-        unc_sys = float(settings.sigma_z * integrated_area)
-        unc_rand = float(settings.sigma_z * win.cell_area * math.sqrt((frac[inside] ** 2).sum()))
 
     units: Units = units_from_crs(surface.crs, settings.z_unit)
     if surface.crs is None:
@@ -214,7 +270,7 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
              "volume_label": units.volume_label, "xy_to_m": units.xy_to_m, "z_to_m": units.z_to_m,
              "z_assumed": units.z_assumed}
 
-    return VolumeResult(
+    r = VolumeResult(
         name=name,
         base_method=base.method.value,
         base_label=BASE_LABELS[base.method],
@@ -246,6 +302,12 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
         transform=win.transform,
         base_surface=base,
     )
+    if settings.sigma_z:
+        r.set_uncertainty(settings.sigma_z, "volume settings")
+    elif site_sigma_z:
+        r.set_uncertainty(site_sigma_z, sigma_source)
+    r.set_density(settings.density, settings.material)
+    return r
 
 
 def write_dz_geotiff(result: VolumeResult, path: str, crs=None):
@@ -261,3 +323,18 @@ def write_dz_geotiff(result: VolumeResult, path: str, crs=None):
     with rasterio.open(path, "w", **profile) as ds:
         ds.write(data, 1)
         ds.set_band_description(1, "terrain minus base (positive = cut)")
+
+
+def combined_uncertainty(results) -> Optional[dict]:
+    """Uncertainty of a total over several volumes on one surface (native units): the surface terms share one
+    σz, so they add up; the base-fit terms are independent, so they add in quadrature. None if any volume
+    has no uncertainty."""
+    rs = list(results)
+    if not rs or any(not r.uncertainty for r in rs):
+        return None
+    surf = sum(r.uncertainty["surface"] for r in rs)
+    base = math.sqrt(sum(r.uncertainty["base"] ** 2 for r in rs))
+    tot = math.hypot(surf, base)
+    net = sum(r.net for r in rs)
+    return {"surface": surf, "base": base, "total": tot, "total_95": 1.96 * tot,
+            "pct": 100.0 * tot / abs(net) if net else None}

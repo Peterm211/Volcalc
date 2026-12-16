@@ -141,11 +141,21 @@ def write_results_geojson(path: str, items: list[tuple[Polygon, dict]], crs=None
         json.dump(fc, f, indent=1, default=float)
 
 
+def _mass_cols(r: dict) -> list:
+    t = r.get("tonnage")
+    un = r.get("uncertainty") or {}
+    return [r.get("material", ""), r.get("density") or "", "" if t is None else t,
+            "" if t is None else t / 0.90718474, un.get("total", ""), un.get("total_95", ""),
+            "" if un.get("pct") is None else un.get("pct"), un.get("sigma_z", ""), un.get("source", "")]
+
+
 def write_results_csv(path: str, results: list[dict]):
     cols = ["name", "base_label", "cut", "fill", "net", "cut_yd3", "fill_yd3", "net_yd3", "cut_m3", "fill_m3",
             "net_m3", "polygon_area", "cell_size", "void_pct", "perimeter_misfit_mean", "perimeter_misfit_rmse",
             "uncertainty_systematic", "volume_unit", "area_unit", "warnings",
-            "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3", "excluded_area"]
+            "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3", "excluded_area",
+            "material", "density_t_m3", "tonnage_t", "tonnage_us_tons", "uncertainty_1sigma", "uncertainty_95",
+            "uncertainty_pct", "uncertainty_sigma_z", "uncertainty_source"]
     with_site = any("site" in r for r in results)  # multi-site export: site name in the first column
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -159,4 +169,4 @@ def write_results_csv(path: str, results: list[dict]):
                         r["units"]["area_label"], "; ".join(r["warnings"]),
                         r["cut_conv"]["ft3"], r["fill_conv"]["ft3"], r["net_conv"]["ft3"],
                         r["cut_conv"]["usft3"], r["fill_conv"]["usft3"], r["net_conv"]["usft3"],
-                        r.get("excluded_area", 0.0)])
+                        r.get("excluded_area", 0.0), *_mass_cols(r)])

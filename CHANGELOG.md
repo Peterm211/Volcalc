@@ -16,6 +16,30 @@ All notable changes to VolCalc are listed here. Dates are YYYY-MM-DD.
 - Map axes show plain coordinates (3000150, not 3.00015e+06), with as many decimals as the tick spacing needs.
 
 ### Added
+- **Tonnage.** Each volume can have a material and bulk density (**Volume ▸ Material & Density…**, `Ctrl+M`, for
+  all selected volumes; or the **Material** tab of Volume Settings). There are presets of typical loose densities,
+  and the density can be entered in t/m³, US ton/yd³, lb/ft³ or kg/m³. Tonnage = net volume × density, shown in
+  tonnes or US tons (**View ▸ Mass Unit**):
+  - in the results panel, the selection total and the PDF report (summary column, totals and each volume's page);
+  - in the CSV (`material`, `density_t_m3`, `tonnage_t`, `tonnage_us_tons`) and JSON exports.
+  - Changing a density needs no recompute. Command line: `--density` (number in t/m³, or with a unit, e.g.
+    `1.4ton/yd3`) and `--material`.
+- **Volume uncertainty from the accuracy assessment.** Volumes without their own σz now use the site's RMSEV
+  (open-terrain checkpoints) from the Accuracy Assessment, updating as checkpoints are marked.
+  - Each volume gets ±1σ and ±95%: a surface term (σz × area, conservative) combined with a base-fit term
+    (perimeter misfit RMSE × area for Triangulated and Fit Plane bases).
+  - It is shown in the results panel and the report (summary column, totals and an explanation on each volume's
+    page), and in the CSV (`uncertainty_1sigma`, `uncertainty_95`, `uncertainty_pct`, …) and JSON exports.
+  - Totals add the shared surface terms and combine the base terms; all-sites totals combine the sites.
+- **Cross-sections** (**Tools ▸ Cross-Sections**, `Ctrl+Shift+X`; **Draw Cross-Section**, `S`). Draw a line on
+  the map to get a profile of the surface and of the base surface of every volume it crosses, with cut and fill
+  shaded and the cross-sectional cut and fill areas.
+  - Hovering shows chainage, elevation and cut/fill depth, with a marker on the map.
+  - Vertical exaggeration can fit the panel or be a fixed ratio. Profiles export as CSV or PNG.
+  - Sections (A–A′, B–B′…) appear in the Layers list, can be renamed or deleted, are saved per site and follow
+    undo. The PDF report has a **Cross-sections** option (a map of the lines and every profile).
+  - Command line: `volcalc profile SURFACE --line "x1,y1 x2,y2" [--polygons FILE] --out-csv/--out-png`;
+    `volcalc report` includes saved sections.
 - **Vertical and horizontal coordinate systems for surveyed points (accuracy assessment).** The point import now
   sets the points' horizontal system (any EPSG code, including latitude/longitude) and their vertical datum: the
   surface's, GNSS ellipsoidal heights, NAVD88 (m / US ft / ft), NGVD29, CGVD2013, EGM2008, EGM96 or any vertical
