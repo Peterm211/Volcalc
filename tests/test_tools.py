@@ -230,7 +230,7 @@ def test_gui_measure():
 
 
 def test_gui_exclusions_and_contours(tmp_path):
-    from PySide6.QtCore import QSettings
+    from volcalc.gui.prefs import settings as _prefs
 
     app, w = _window()
     s = plane(bump=(40, 40, 46, 44, 3.0))
@@ -287,7 +287,7 @@ def test_gui_exclusions_and_contours(tmp_path):
     assert w2.contours_shown and w2.contour_settings.interval == 0.5 and w2.map.contours is not None
     w2.dirty = False
     w2.close()
-    QSettings("VolCalc", "VolCalc").remove("map_style")
+    _prefs().remove("map_style")
 
 
 def test_report_with_contours_and_exclusions(tmp_path):
@@ -312,3 +312,107 @@ def test_report_with_contours_and_exclusions(tmp_path):
 
     text = " ".join(pg.extract_text() for pg in PdfReader(str(tmp_path / "r.pdf")).pages)
     assert "Contour interval 1" in text and "Excluded areas" in text and "Hatched purple" in text
+
+
+class _FakeDrag:
+    """Just enough of a pyqtgraph mouse-drag event for MapView._on_drag."""
+
+    def __init__(self, vb, start, now, phase):
+        from PySide6.QtCore import QPointF
+
+        self._down = vb.mapFromView(QPointF(*start))
+        self._pos = vb.mapFromView(QPointF(*now))
+        self._phase = phase
+
+    def button(self):
+        from PySide6.QtCore import Qt
+
+        return Qt.LeftButton
+
+    def isStart(self):  # noqa: N802
+        return self._phase == "start"
+
+    def isFinish(self):  # noqa: N802
+        return self._phase == "finish"
+
+    def buttonDownPos(self, _btn):  # noqa: N802
+        return self._down
+
+    def pos(self):
+        return self._pos
+
+
+def _drag(m, a, b):
+    for phase, p in (("start", a), ("move", ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)), ("finish", b)):
+        assert m._on_drag(_FakeDrag(m.vb, a, p, phase))
+
+
+def test_gui_edit_exclusion_outline(tmp_path):
+    import rasterio
+
+    from volcalc import load_surface
+
+    app, w = _window()
+    w.resize(1000, 700)
+    w.show()
+    s = plane(bump=(40, 40, 46, 44, 3.0))
+    dem = str(tmp_path / "bump.tif")
+    with rasterio.open(dem, "w", driver="GTiff", height=s.z.shape[0], width=s.z.shape[1], count=1, dtype="float64",
+                       transform=s.transform) as ds:
+        ds.write(s.z, 1)
+    s = load_surface(dem)
+    w._surface_loaded(s, dem, {})
+    w.tabs.setCurrentIndex(1)
+    w._polygon_drawn(np.array([(30, 30), (60, 30), (60, 60), (30, 60)]))
+    w.map.zoom_to((35, 35, 50, 50), 0.0)
+    app.processEvents()
+    v0 = w.items[0].result.net
+    # an exclusion over only part of the bump: the volume drops, but not to zero
+    w.map.start_drawing("exclusion")
+    w.map.draft = [(39, 39), (43, 39), (43, 45), (39, 45)]
+    w.map._finish()
+    v_part = w.items[0].result.net
+    assert 0.5 < v_part < v0 - 0.5
+    # edit its outline: drag the two right-hand vertices past the bump
+    w._exclusion_action(0, "edit")
+    m = w.map
+    assert m.edit_excl == 0 and m._excl_edit_arts is not None and "Editing Exclusion 1" in w.statusBar().currentMessage()
+    n_undo = len(w._undo)
+    _drag(m, (43, 39), (47.5, 39))
+    _drag(m, (43, 45), (47.5, 45))
+    ex = w.sites[0].exclusions[0]
+    assert ex.polygon.bounds == pytest.approx((39, 39, 47.5, 45))
+    assert abs(w.items[0].result.net) < 0.5  # the whole bump is excluded now
+    assert len(w._undo) == n_undo + 2 and w._undo[-1][0] == "Move exclusion vertex"
+    assert w.map.edit_excl == 0  # still editing
+    # a midpoint handle adds a vertex; a vertex can be deleted (not below 3)
+    xy = m._sel_xy()
+    mid = tuple((xy[0] + xy[1]) / 2)
+    _drag(m, mid, (mid[0], 37))
+    assert len(w.sites[0].exclusions[0].polygon.exterior.coords) == 6
+    assert m.delete_vertex(1) and len(w.sites[0].exclusions[0].polygon.exterior.coords) == 5
+    # each edit is one undo step (2 moves, 1 insert, 1 delete), and undo recomputes the volume
+    assert len(w._undo) == n_undo + 4
+    for _ in range(4):
+        w.undo()
+    assert w.sites[0].exclusions[0].polygon.bounds == pytest.approx((39, 39, 43, 45))
+    assert w.items[0].result.net == pytest.approx(v_part)
+    # Esc ends the edit; starting another tool does too
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    m.edit_exclusion(0)
+    m.eventFilter(m.view, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+    assert m.edit_excl == -1
+    m.edit_exclusion(0)
+    m.start_drawing("measure_line")
+    assert m.edit_excl == -1
+    m.cancel_drawing()
+    # a multi-part area can't be edited
+    from shapely.geometry import MultiPolygon, box
+
+    w.sites[0].exclusions[0].polygon = MultiPolygon([box(0, 0, 1, 1), box(3, 3, 4, 4)])
+    m.edit_exclusion(0)
+    assert m.edit_excl == -1
+    w.dirty = False
+    w.close()

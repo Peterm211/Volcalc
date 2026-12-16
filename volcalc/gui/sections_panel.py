@@ -13,9 +13,13 @@ from PySide6.QtWidgets import (QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayo
 
 from ..sections import cut_fill_area, profile, save_profile_png, write_profile_csv
 
-BG = "#20242a"
-SURFACE = "#9fd3ff"
-BASE = "#ffd400"
+# colours for a light (default) or dark plot background; View ▸ Dark Map Background switches
+PALETTES = {
+    "light": {"bg": "#ffffff", "text": "#444444", "axis": "#9a9a9a", "surface": "#1f6fb2", "base": "#b8860b",
+              "name": "#7a5c00", "bend": "#9a9a9a"},
+    "dark": {"bg": "#20242a", "text": "#bbbbbb", "axis": "#666666", "surface": "#9fd3ff", "base": "#ffd400",
+             "name": "#ffe680", "bend": "#666666"},
+}
 CUT = (224, 82, 82, 110)
 FILL = (63, 174, 90, 110)
 
@@ -72,13 +76,14 @@ class SectionPanel(QWidget):
         self.info.setStyleSheet("color:#888")
         row2.addWidget(self.info, 1)
         lay.addLayout(row2)
-        self.plot = pg.PlotWidget(background=BG)
+        self._pal = PALETTES["light"]
+        self.plot = pg.PlotWidget(background=self._pal["bg"])
         self.plot.setMenuEnabled(False)
         self.plot.showGrid(x=True, y=True, alpha=0.18)
         for ax in ("left", "bottom"):
             a = self.plot.getAxis(ax)
-            a.setTextPen("#bbbbbb")
-            a.setPen("#666666")
+            a.setTextPen(self._pal["text"])
+            a.setPen(self._pal["axis"])
             a.enableAutoSIPrefix(False)
         self.vb = self.plot.getViewBox()
         lay.addWidget(self.plot, 1)
@@ -89,7 +94,7 @@ class SectionPanel(QWidget):
         self.dot = pg.ScatterPlotItem(size=8, brush=pg.mkBrush("#ff9f43"), pen=pg.mkPen("black"))
         self.plot.scene().sigMouseMoved.connect(self._moved)
         self.empty = QLabel("No cross-sections yet. Draw one across the piles on the map.", self.plot)
-        self.empty.setStyleSheet("color:#bbbbbb; background: transparent;")
+        self.empty.setStyleSheet(f"color:{self._pal['text']}; background: transparent;")
         self.empty.move(20, 20)
         self.refresh()
 
@@ -102,6 +107,18 @@ class SectionPanel(QWidget):
 
     def current(self) -> int:
         return self.combo.currentIndex()
+
+    def set_dark(self, dark: bool):
+        """Dark or light plot background (and colours that read on it)."""
+        self._pal = PALETTES["dark" if dark else "light"]
+        self.plot.setBackground(self._pal["bg"])
+        for ax in ("left", "bottom"):
+            a = self.plot.getAxis(ax)
+            a.setTextPen(self._pal["text"])
+            a.setPen(self._pal["axis"])
+        self.empty.setStyleSheet(f"color:{self._pal['text']}; background: transparent;")
+        self._key = None  # redraw with the new colours
+        self._draw()
 
     def refresh(self, keep: bool = True):
         """Re-read the sections (and the volumes and surface) and redraw the current profile."""
@@ -167,11 +184,13 @@ class SectionPanel(QWidget):
                     c1 = pg.PlotCurveItem(p.s[sl], np.where(ok[sl], lo[sl], zb[sl]))
                     c2 = pg.PlotCurveItem(p.s[sl], np.where(ok[sl], hi[sl], zb[sl]))
                     self.plot.addItem(pg.FillBetweenItem(c1, c2, brush=pg.mkBrush(*colour)))
-            self.plot.addItem(pg.PlotCurveItem(p.s, zb, pen=pg.mkPen(BASE, width=1.6, style=Qt.DashLine),
+            self.plot.addItem(pg.PlotCurveItem(p.s, zb, pen=pg.mkPen(self._pal["base"], width=1.6, style=Qt.DashLine),
                                                connect="finite"))
-        self.plot.addItem(pg.PlotCurveItem(p.s, p.z, pen=pg.mkPen(SURFACE, width=2), connect="finite"))
+        self.plot.addItem(pg.PlotCurveItem(p.s, p.z, pen=pg.mkPen(self._pal["surface"], width=2),
+                                           connect="finite"))
         for v in p.vertex_s[1:-1]:  # bends in the section line
-            self.plot.addItem(pg.InfiniteLine(v, angle=90, pen=pg.mkPen("#666666", width=1, style=Qt.DotLine)))
+            self.plot.addItem(pg.InfiniteLine(v, angle=90, pen=pg.mkPen(self._pal["bend"], width=1,
+                                                                                    style=Qt.DotLine)))
         a, b = sec.end_labels()
         for lab, s0, anchor in ((a, 0.0, (0, 1)), (b, p.length, (1, 1))):
             t = pg.TextItem(lab, color="#ffffff", anchor=anchor, fill=pg.mkBrush(170, 90, 20, 220))
@@ -181,14 +200,14 @@ class SectionPanel(QWidget):
             ok = np.where(np.isfinite(zb))[0]
             if len(ok):
                 mid = ok[len(ok) // 2]
-                t = pg.TextItem(name, color="#ffe680", anchor=(0.5, 1))
+                t = pg.TextItem(name, color=self._pal["name"], anchor=(0.5, 1))
                 t.setPos(p.s[mid], np.nanmax(np.r_[p.z[ok], zb[ok]]))
                 self.plot.addItem(t)
         self.plot.addItem(self.vline, ignoreBounds=True)
         self.plot.addItem(self.dot)
         self.vline.hide()
-        self.plot.setLabel("bottom", f"Chainage ({p.units.get('xy', '')})", color="#bbbbbb")
-        self.plot.setLabel("left", f"Elevation ({p.units.get('z', '')})", color="#bbbbbb")
+        self.plot.setLabel("bottom", f"Chainage ({p.units.get('xy', '')})", color=self._pal["text"])
+        self.plot.setLabel("left", f"Elevation ({p.units.get('z', '')})", color=self._pal["text"])
         areas = cut_fill_area(p)
         xyu, zu = p.units.get("xy", ""), p.units.get("z", "")
         au = f"{xyu}·{zu}" if xyu != zu else f"{xyu}²"
@@ -291,6 +310,6 @@ def _runs(mask: np.ndarray):
 
 
 def _top(p) -> float:
-    zs = np.r_[p.z, *[zb for _n, zb in p.bases]] if p.bases else p.z
+    zs = np.concatenate([p.z, *[zb for _n, zb in p.bases]]) if p.bases else p.z
     zs = zs[np.isfinite(zs)]
     return float(zs.max()) if len(zs) else 0.0

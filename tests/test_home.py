@@ -19,10 +19,10 @@ def test_resources_and_whats_new():
 
 def test_home_tab(tmp_path, monkeypatch):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QSettings
     from PySide6.QtWidgets import QApplication
 
     import volcalc.synthetic as ms
+    from volcalc.gui.prefs import settings as _prefs
     from volcalc.gui.app import TAB_3D, TAB_HOME, TAB_MAP, MainWindow
     from volcalc.project import Project, Site, save_project
 
@@ -31,7 +31,7 @@ def test_home_tab(tmp_path, monkeypatch):
     p = str(tmp_path / "yard.vcproj")
     save_project(p, Project(sites=[Site(name="Yard", surface_path=str(tmp_path / "synthetic_dem.tif"))],
                             view={"tab": 1}))  # saved while on the 3D view
-    qs = QSettings("VolCalc", "VolCalc")
+    qs = _prefs()
     old = qs.value("recent_projects", [])
     qs.setValue("recent_projects", [p, str(tmp_path / "gone.vcproj")])
     try:

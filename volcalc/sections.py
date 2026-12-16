@@ -200,7 +200,7 @@ def plot_profile(ax, prof: Profile, name: str = "", exaggeration: Optional[float
     for v in prof.vertex_s[1:-1]:
         ax.axvline(v, color="#999999", lw=0.5, ls=":", zorder=0)
     ax.set_xlim(0, prof.length or 1)
-    zs = np.r_[prof.z, *[zb for _n, zb in prof.bases]] if prof.bases else prof.z
+    zs = np.concatenate([prof.z, *[zb for _n, zb in prof.bases]]) if prof.bases else prof.z
     zs = zs[np.isfinite(zs)]
     if len(zs):
         lo, hi = float(zs.min()), float(zs.max())

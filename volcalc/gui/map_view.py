@@ -27,7 +27,11 @@ pg.setConfigOptions(imageAxisOrder="row-major")
 PICK_PX = 9
 LOD_DELAY_MS = 90  # re-cut the surface image and contours this long after the view stops changing
 MAX_DISPLAY_CELLS = 8_000_000
-BG = "#20242a"
+# the frame around the surface and the axes: light (default) or dark (View ▸ Dark Map Background)
+THEMES = {"light": {"bg": "#e6e9ed", "axis_text": "#4a525c", "axis_line": "#aab1b9", "message": "#5a6470"},
+          "dark": {"bg": "#20242a", "axis_text": "#8a929c", "axis_line": "#3a4049", "message": "#9aa3ad"}}
+BG = THEMES["light"]["bg"]
+EXCL_EDIT = "#a34be8"  # handles on an exclusion outline being edited
 
 
 def _lw(slider):
@@ -239,7 +243,10 @@ class MapView(QWidget):
     drawingChanged = Signal(bool)
     symbologyChanged = Signal(dict)
     exclusionFinished = Signal(object)  # (N, 2) ndarray: a new exclusion area
-    exclusionAction = Signal(int, str)  # exclusion index, "delete" | "toggle" | "rename"
+    exclusionAction = Signal(int, str)  # exclusion index, "delete" | "toggle" | "rename" | "edit"
+    exclusionEditStarted = Signal(int, str)  # just before an exclusion outline changes (for undo): index, label
+    exclusionEdited = Signal(int, object)  # an exclusion outline changed: index, its polygon before the edit
+    exclusionEditMode = Signal(int)  # editing this exclusion's outline (-1: no longer)
     measureChanged = Signal(str, object, bool)  # kind, (N, 2) points, finished?
     measureEnded = Signal()  # the measure tool was left (Esc)
     measurementChanged = Signal()  # a measurement was added to or removed from the map (layers panel)
@@ -268,8 +275,8 @@ class MapView(QWidget):
         for name in ("left", "bottom"):
             ax = self.plot.getAxis(name)
             ax.enableAutoSIPrefix(False)
-            ax.setTextPen(pg.mkPen("#8a929c"))
-            ax.setPen(pg.mkPen("#3a4049"))
+            ax.setTextPen(pg.mkPen(THEMES["light"]["axis_text"]))
+            ax.setPen(pg.mkPen(THEMES["light"]["axis_line"]))
             ax.setStyle(tickFont=_font(7.5))
         # wide enough for projected coordinates from the first frame (pyqtgraph otherwise widens the axis
         # only after a repaint, so the first view has no Y labels)
@@ -284,7 +291,7 @@ class MapView(QWidget):
         self.message = QLabel(self.view)  # shown on an empty map
         self.message.setAlignment(Qt.AlignCenter)
         self.message.setWordWrap(True)
-        self.message.setStyleSheet("color:#9aa3ad; font-size:10pt; background:transparent;")
+        self.message.setStyleSheet(f"color:{THEMES['light']['message']}; font-size:10pt; background:transparent;")
         self.message.hide()
 
         self.surface = None
@@ -300,6 +307,9 @@ class MapView(QWidget):
         self.measuring = False  # the measure tool stays active between measurements
         self.measurement = None  # (kind, (N, 2) points) of the last finished measurement, shown until cleared
         self.exclusions = []  # ExclusionArea list (shown hatched)
+        self.edit_excl = -1  # exclusion whose outline is being edited (handles shown), or -1
+        self._excl_before = None  # its polygon when the current edit started
+        self._excl_edit_arts = None  # (outline, vertices, midpoint handles) of that outline
         self.show_exclusions = True
         self.show_surface = True  # layers panel ticks
         self.show_volumes = True
@@ -671,8 +681,8 @@ class MapView(QWidget):
             if r is not None and (d.show_terrain or d.show_base):
                 self._overlay_artists.append(self._cutfill_image(r, d))
             xy = np.asarray(it.polygon.exterior.coords)[:, :2]
-            sel = i == self.selected
-            hl = sel or i in self.highlighted
+            sel = i == self.selected and self.edit_excl < 0  # no volume handles while an exclusion is edited
+            hl = i == self.selected or i in self.highlighted
             ln = self._add(pg.PlotCurveItem(xy[:, 0], xy[:, 1], antialias=True,
                                             pen=pg.mkPen(d.line_color, width=_lw(d.line_width) + (1.2 if hl else 0))),
                            10)
@@ -744,7 +754,29 @@ class MapView(QWidget):
     # ------------------------------------------------------------------ exclusion areas
     def set_exclusions(self, areas):
         self.exclusions = list(areas)
+        if self.edit_excl >= len(self.exclusions) or (self.edit_excl >= 0 and not self._excl_editable(self.edit_excl)):
+            self.edit_excl = -1
+            self.exclusionEditMode.emit(-1)
         self.refresh()
+
+    def _excl_editable(self, k) -> bool:
+        return 0 <= k < len(self.exclusions) and self.exclusions[k].polygon.geom_type == "Polygon"
+
+    def edit_exclusion(self, k: int):
+        """Show handles on exclusion k's outline: drag a vertex, drag a midpoint handle to add one, right-click or
+        Ctrl+click a vertex to delete it. Esc, Enter or a click outside it ends the edit."""
+        if not self._excl_editable(k) or self.drawing:
+            return
+        self.edit_excl = k
+        self.show_exclusions = True
+        self.refresh()
+        self.exclusionEditMode.emit(k)
+
+    def stop_exclusion_edit(self):
+        if self.edit_excl >= 0:
+            self.edit_excl = -1
+            self.refresh()
+            self.exclusionEditMode.emit(-1)
 
     def _exclusion_artists(self):
         arts = []
@@ -756,6 +788,18 @@ class MapView(QWidget):
             c = p.representative_point()
             arts.append(self._text(a.name + ("" if a.enabled else " (off)"), c.x, c.y, colour="#f0dcff", pt=7,
                                    fill=pg.mkBrush(60, 10, 90, 205), z=9))
+        self._excl_edit_arts = None
+        if self.edit_excl >= 0 and self._excl_editable(self.edit_excl):
+            xy = np.asarray(self.exclusions[self.edit_excl].polygon.exterior.coords)[:, :2]
+            ln = self._add(pg.PlotCurveItem(xy[:, 0], xy[:, 1], antialias=True, pen=pg.mkPen(EXCL_EDIT, width=2.4)),
+                           13)
+            mk = self._add(pg.ScatterPlotItem(xy[:-1, 0], xy[:-1, 1], size=10, brush=pg.mkBrush(EXCL_EDIT),
+                                              pen=pg.mkPen("white", width=1.4)), 14)
+            mids = (xy[:-1] + xy[1:]) / 2
+            mh = self._add(pg.ScatterPlotItem(mids[:, 0], mids[:, 1], size=8, brush=None,
+                                              pen=pg.mkPen(EXCL_EDIT, width=1.4)), 14)
+            arts += [ln, mk, mh]
+            self._excl_edit_arts = (ln, mk, mh)
         return arts
 
     def _exclusion_at(self, x, y):
@@ -773,6 +817,10 @@ class MapView(QWidget):
         menu.addSeparator()
         menu.addAction("Turn off (keep the outline)" if a.enabled else "Turn on",
                        lambda: self.exclusionAction.emit(k, "toggle"))
+        ed = menu.addAction("Edit outline", lambda: self.edit_exclusion(k))
+        if not self._excl_editable(k):
+            ed.setEnabled(False)
+            ed.setText("Edit outline (not for a multi-part area)")
         menu.addAction("Rename…", lambda: self.exclusionAction.emit(k, "rename"))
         menu.addAction("Delete", lambda: self.exclusionAction.emit(k, "delete"))
         menu.exec(QCursor.pos())
@@ -963,8 +1011,20 @@ class MapView(QWidget):
         else:
             self._section_marker.setData([xy[0]], [xy[1]])
 
+    def set_dark(self, dark: bool):
+        """Dark or light frame around the surface (and axis colours to match)."""
+        t = THEMES["dark" if dark else "light"]
+        self.dark = dark
+        self.view.setBackground(t["bg"])
+        for name in ("left", "bottom"):
+            ax = self.plot.getAxis(name)
+            ax.setTextPen(pg.mkPen(t["axis_text"]))
+            ax.setPen(pg.mkPen(t["axis_line"]))
+        self.message.setStyleSheet(f"color:{t['message']}; font-size:10pt; background:transparent;")
+
     # ------------------------------------------------------------------ drawing
     def start_drawing(self, kind: str = "volume"):
+        self.stop_exclusion_edit()
         self.draw_kind = kind if kind in self.DRAW_KINDS else "volume"
         if not self.draw_kind.startswith("measure"):
             self.measuring = False
@@ -1043,10 +1103,34 @@ class MapView(QWidget):
 
     _blit_draft = _show_draft  # older name
 
+    def _target(self):
+        """What vertex edits apply to: ("excl", k) while an exclusion outline is being edited, else ("vol", i)."""
+        return ("excl", self.edit_excl) if self.edit_excl >= 0 else ("vol", self.selected)
+
     def _sel_xy(self):
+        kind, i = self._target()
+        if kind == "excl":
+            return (np.asarray(self.exclusions[i].polygon.exterior.coords)[:-1, :2]
+                    if self._excl_editable(i) else None)
         if self.selected < 0 or self.selected >= len(self.items) or not self.items[self.selected].visible:
             return None
         return np.asarray(self.items[self.selected].polygon.exterior.coords)[:-1, :2]
+
+    def _edit_started(self, target, label):
+        kind, i = target
+        if kind == "excl":
+            self._excl_before = self.exclusions[i].polygon
+            self.exclusionEditStarted.emit(i, label.replace("vertex", "exclusion vertex"))
+        else:
+            self.editStarted.emit(i, label)
+
+    def _edited(self, target):
+        kind, i = target
+        if kind == "excl":
+            before, self._excl_before = self._excl_before, None
+            self.exclusionEdited.emit(i, before)
+        else:
+            self.vertexMoved.emit(i)
 
     def _px_dist(self, pts, x, y):
         pw, ph = self.vb.viewPixelSize()
@@ -1089,32 +1173,38 @@ class MapView(QWidget):
             return None
         return k, (float(q[k, 0] * pw), float(q[k, 1] * ph))
 
-    def _set_polygon(self, idx, xy):
+    def _set_polygon(self, target, xy):
         from shapely.geometry import Polygon
 
+        kind, idx = target if isinstance(target, tuple) else ("vol", target)
+        if kind == "excl":
+            a = self.exclusions[idx]  # the app's own area object: it reads the new outline from it
+            a.polygon = Polygon(xy, [r.coords for r in a.polygon.interiors])
+            return
         it = self.items[idx]
         it.polygon = Polygon(xy)
         it.result = None
 
-    def insert_vertex(self, edge, point):
-        idx = self.selected
+    def insert_vertex(self, edge, point, notify_start: bool = True):
+        target = self._target()
         xy = self._sel_xy()
         if xy is None:
             return None
-        self.editStarted.emit(idx, "Insert vertex")
+        if notify_start:
+            self._edit_started(target, "Insert vertex")
         xy = np.insert(xy, edge + 1, point, axis=0)
-        self._set_polygon(idx, xy)
+        self._set_polygon(target, xy)
         return edge + 1
 
     def delete_vertex(self, k):
-        idx = self.selected
+        target = self._target()
         xy = self._sel_xy()
         if xy is None or len(xy) <= 3:
             return False
-        self.editStarted.emit(idx, "Delete vertex")
-        self._set_polygon(idx, np.delete(xy, k, axis=0))
+        self._edit_started(target, "Delete vertex")
+        self._set_polygon(target, np.delete(xy, k, axis=0))
         self.refresh()
-        self.vertexMoved.emit(idx)
+        self._edited(target)
         return True
 
     def _vertex_menu(self, k):
@@ -1122,7 +1212,10 @@ class MapView(QWidget):
         a = menu.addAction("Delete vertex", lambda: self.delete_vertex(k))
         a.setEnabled(len(self._sel_xy()) > 3)
         if len(self._sel_xy()) <= 3:
-            a.setText("Delete vertex (a volume needs at least 3)")
+            a.setText("Delete vertex (an outline needs at least 3)")
+        if self.edit_excl >= 0:
+            menu.addSeparator()
+            menu.addAction("Done editing (Esc)", self.stop_exclusion_edit)
         menu.exec(QCursor.pos())
 
     # ------------------------------------------------------------------ mouse and keys
@@ -1168,9 +1261,20 @@ class MapView(QWidget):
             if ev.double() and k is None:
                 e = self._nearest_edge(x, y)
                 if e is not None:
+                    target = self._target()
                     self.insert_vertex(*e)
                     self.refresh()
-                    self.vertexMoved.emit(self.selected)
+                    self._edited(target)
+                    return
+                # double-click inside an exclusion area: edit its outline
+                if self.show_exclusions and self.exclusions:
+                    ex = self._exclusion_at(x, y)
+                    if ex is not None and ex != self.edit_excl:
+                        self.edit_exclusion(ex)
+                        return
+            if (self.edit_excl >= 0 and k is None and self._nearest_midpoint(x, y) is None
+                    and self._nearest_edge(x, y) is None and self._exclusion_at(x, y) != self.edit_excl):
+                self.stop_exclusion_edit()  # a click away from the outline being edited ends the edit
 
     def _on_drag(self, ev) -> bool:
         """Dragging a vertex or a midpoint handle of the selected volume. Returns True if it handled the drag
@@ -1186,27 +1290,28 @@ class MapView(QWidget):
             sx, sy = float(p.x()), float(p.y())
             k = self._nearest_vertex(sx, sy)
             if k is not None:
-                self._drag = [self.selected, k, False]
+                self._drag = [self._target(), k, False]
             else:
                 m = self._nearest_midpoint(sx, sy)
                 if m is None:
                     return False
                 xy = self._sel_xy()
                 mid = tuple((xy[m] + xy[(m + 1) % len(xy)]) / 2)
-                nk = self.insert_vertex(m, mid)
-                self._drag = [self.selected, nk, True]
+                target = self._target()
+                self._edit_started(target, "Insert vertex")
+                nk = self.insert_vertex(m, mid, notify_start=False)
+                self._drag = [target, nk, True]
                 self.refresh()
         if self._drag is None:
             return False
-        idx, k, moved = self._drag
+        target, k, moved = self._drag
         if not moved:
-            self.editStarted.emit(idx, "Move vertex")
+            self._edit_started(target, "Move vertex")
             self._drag[2] = True
-        it = self.items[idx]
-        xy = np.asarray(it.polygon.exterior.coords)[:-1, :2].copy()
+        xy = self._sel_xy().copy()
         xy[k] = (x, y)
-        self._set_polygon(idx, xy)
-        arts = self._item_artists.get(idx)
+        self._set_polygon(target, xy)
+        arts = self._excl_edit_arts if target[0] == "excl" else self._item_artists.get(target[1])
         if arts:  # move just this outline; the full refresh happens after recompute
             closed = np.vstack([xy, xy[:1]])
             arts[0].setData(closed[:, 0], closed[:, 1])
@@ -1217,7 +1322,7 @@ class MapView(QWidget):
         if ev.isFinish():
             self._drag = None
             self.refresh()
-            self.vertexMoved.emit(idx)
+            self._edited(target)
         return True
 
     def _cursor_z(self, x, y) -> float:
@@ -1278,6 +1383,10 @@ class MapView(QWidget):
     def eventFilter(self, obj, ev):  # noqa: N802 - Qt override
         from PySide6.QtCore import QEvent
 
+        if (obj is self.view and ev.type() == QEvent.KeyPress and not self.drawing and self.edit_excl >= 0
+                and ev.key() in (Qt.Key_Escape, Qt.Key_Return, Qt.Key_Enter)):
+            self.stop_exclusion_edit()
+            return True
         if obj is self.view and ev.type() == QEvent.KeyPress and self.drawing:
             key = ev.key()
             if key in (Qt.Key_Return, Qt.Key_Enter):

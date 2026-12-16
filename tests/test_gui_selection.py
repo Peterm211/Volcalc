@@ -15,12 +15,12 @@ from volcalc.io_vector import read_polygons  # noqa: E402
 
 @pytest.fixture(scope="module")
 def window(tmp_path_factory):
-    from PySide6.QtCore import QSettings
+    from volcalc.gui.prefs import settings as _prefs
     from PySide6.QtWidgets import QApplication
 
     from volcalc.gui.app import MainWindow, VolumeItem
 
-    QSettings("VolCalc", "VolCalc").setValue("report_logo", "")
+    _prefs().setValue("report_logo", "")
     app = QApplication.instance() or QApplication([])
     d = tmp_path_factory.mktemp("site")
     ms.main(str(d))
@@ -80,7 +80,9 @@ def test_export_only_selected(window, tmp_path, monkeypatch):
     assert len(json.load(open(target["path"]))["results"]) == len(w.items)
 
     # vector export dialog: defaults to the selection
-    monkeypatch.setattr(appmod.QSettings, "value", lambda self, k, d=None: d)
+    from PySide6.QtCore import QSettings
+
+    monkeypatch.setattr(QSettings, "value", lambda self, k, d=None: d)
     from volcalc.gui import export_dialog
     seen = {}
 

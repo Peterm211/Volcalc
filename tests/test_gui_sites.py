@@ -56,10 +56,10 @@ def data(tmp_path_factory):
 
 @pytest.fixture
 def app():
-    from PySide6.QtCore import QSettings
+    from volcalc.gui.prefs import settings as _prefs
     from PySide6.QtWidgets import QApplication
 
-    QSettings("VolCalc", "VolCalc").setValue("save_surface_cache", True)
+    _prefs().setValue("save_surface_cache", True)
     return QApplication.instance() or QApplication([])
 
 

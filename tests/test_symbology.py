@@ -137,7 +137,7 @@ def test_3d_checkpoint_markers(rgb_surface):
 
 def test_gui_symbology_and_3d_checkpoints(rgb_surface, tmp_path):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtCore import QSettings
+    from volcalc.gui.prefs import settings as _prefs
     from PySide6.QtWidgets import QApplication
 
     from volcalc.accuracy import CheckPoint
@@ -145,7 +145,7 @@ def test_gui_symbology_and_3d_checkpoints(rgb_surface, tmp_path):
 
     app = QApplication.instance() or QApplication([])
     for k in ("map_style", "style3d"):  # start from the defaults, whatever earlier sessions saved
-        QSettings("VolCalc", "VolCalc").remove(k)
+        _prefs().remove(k)
     w = MainWindow()
     s = rgb_surface
     w._surface_loaded(s, s.source, {"resolution": 1.0})
@@ -187,7 +187,7 @@ def test_gui_symbology_and_3d_checkpoints(rgb_surface, tmp_path):
     assert v["map_style"]["mode"] == "intensity" and v["map_style"]["palettes"]["elevation"] == "turbo"
     w.dirty = False
     w.close()
-    QSettings("VolCalc", "VolCalc").remove("map_style")
+    _prefs().remove("map_style")
     w2 = MainWindow()
     w2.open_project(str(tmp_path / "p.vcproj"))
     t0 = time.time()

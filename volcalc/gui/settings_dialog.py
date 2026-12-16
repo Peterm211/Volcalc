@@ -3,16 +3,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QLineEdit,
                                QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QRadioButton,
                                QSlider, QTabWidget, QVBoxLayout, QWidget)
 
-from ..base import BASE_LABELS, BaseMethod
+from ..base import BASE_HELP, BASE_LABELS, BaseMethod
 from ..materials import DENSITY_UNITS, MATERIAL_DENSITY, MATERIALS, from_t_per_m3, to_t_per_m3
 from ..display import DisplaySettings  # noqa: F401 (re-exported)
 from ..volume import VolumeSettings
+from .prefs import settings as _prefs
 
 
 SHADERS = ("Monochrome", "Height", "Cut/Fill depth")
@@ -69,7 +70,7 @@ class MaterialWidget(QWidget):
         self.unit = QComboBox()
         for k, (label, _f) in DENSITY_UNITS.items():
             self.unit.addItem(label, k)
-        unit = QSettings("VolCalc", "VolCalc").value("density_unit", "t/m3")
+        unit = _prefs().value("density_unit", "t/m3")
         self.unit.setCurrentIndex(max(0, self.unit.findData(unit)))
         self._unit = self.unit.currentData()
         row.addWidget(self.density, 1)
@@ -96,7 +97,7 @@ class MaterialWidget(QWidget):
     def _unit_changed(self, *_):
         t = to_t_per_m3(self.density.value(), self._unit) if self.density.value() else None
         self._unit = self.unit.currentData()
-        QSettings("VolCalc", "VolCalc").setValue("density_unit", self._unit)
+        _prefs().setValue("density_unit", self._unit)
         self.set_density(t)
 
     def values(self):
@@ -161,6 +162,11 @@ class VolumeSettingsDialog(QDialog):
             else:
                 rb = QRadioButton(BASE_LABELS[m])
                 bl.addWidget(rb)
+            hint = QLabel(BASE_HELP[m])
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color:#666; margin-left:22px; margin-bottom:4px")
+            bl.addWidget(hint)
+            rb.setToolTip(BASE_HELP[m])
             self.base_group.addButton(rb)
             self.base_buttons[m] = rb
         self.base_buttons[settings.base].setChecked(True)

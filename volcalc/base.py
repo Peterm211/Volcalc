@@ -42,6 +42,19 @@ BASE_LABELS = {
 }
 
 
+# one line each, for the settings dialog
+BASE_HELP = {
+    BaseMethod.TRIANGULATED: "A surface stretched across the perimeter's points. Best for most piles, on flat or "
+                             "sloping ground.",
+    BaseMethod.FIT_PLANE: "A flat, possibly tilted plane fitted to the perimeter. Smooths out bumps along the "
+                          "toe.",
+    BaseMethod.AVERAGE: "Level, at the perimeter's average elevation.",
+    BaseMethod.LOWEST: "Level, at the perimeter's lowest point: everything above it counts (a pile in a dip).",
+    BaseMethod.HIGHEST: "Level, at the perimeter's highest point: the volume of a pit or hole below the rim.",
+    BaseMethod.CUSTOM: "Level, at an elevation you enter (e.g. a pad or design grade).",
+}
+
+
 def densify_ring(xy: np.ndarray, spacing: float) -> np.ndarray:
     """Insert points along each edge of a closed ring (input not repeated at the end)."""
     out = []
