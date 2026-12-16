@@ -10,13 +10,14 @@ import traceback
 from dataclasses import asdict, dataclass, field, replace
 from typing import Optional
 
-from PySide6.QtCore import QItemSelectionModel, QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QIcon, QKeySequence
+from PySide6.QtCore import QItemSelectionModel, QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QDockWidget, QFileDialog,
                                QHBoxLayout,
                                QHeaderView, QInputDialog, QToolButton,
                                QLabel, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar,
-                               QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
+                               QPushButton, QTableWidget, QTableWidgetItem, QTabWidget, QToolBar, QVBoxLayout,
+                               QWidget)
 from shapely.geometry import Polygon
 
 from ..base import BASE_LABELS, BaseMethod
@@ -24,7 +25,9 @@ from ..io_vector import read_polygons, write_results_csv, write_results_geojson
 from .. import __version__
 from ..cache import (cache_path_for, fingerprint, fingerprints_match, load_surface_cache, read_cache_meta,
                      save_surface_cache, usable_cache)
-from ..accuracy import ROLE_CONTROL, AccuracySettings, CheckPoint, residuals
+from ..accuracy import ROLE_CONTROL, AccuracySettings, CheckPoint, residuals, site_sigma_z
+from ..materials import MASS_UNITS, mass, mass_label
+from ..sections import Section, next_name
 from ..project import (PROJECT_EXT, Project, ProjectVolume, Site, changed_since_save, load_project, new_cache_key,
                        result_record,
                        save_project)
@@ -43,7 +46,10 @@ from ..exclusions import ExclusionArea, apply_exclusions, raw_of, read_areas
 from .tools import ContourDialog, MeasurePanel
 from ..project_folder import (copy_files, human_size, is_project_folder, make_folder, outside_files,
                               project_files)
-from .settings_dialog import VolumeSettingsDialog
+from .sections_panel import SectionPanel
+from .settings_dialog import MaterialDialog, VolumeSettingsDialog
+from .icons import tool_icon
+from .prefs import settings as _prefs
 
 
 @dataclass
@@ -81,6 +87,7 @@ class SiteState:
     used: float = 0.0
     accuracy: dict = field(default_factory=dict)  # surveyed checkpoints, marks and settings
     exclusions: list = field(default_factory=list)  # ExclusionArea: removed from the surface and interpolated
+    sections: list = field(default_factory=list)  # Section: cross-section lines
 
     @property
     def ref_path(self) -> Optional[str]:
@@ -116,11 +123,34 @@ class LoadTask(QRunnable):
 
 
 RESULT_ROWS = ["Cut volume (above base)", "Fill volume (below base)", "Total volume (cut − fill)",
-               "2D area", "Base surface", "Base elevation (min / mean / max)", "Perimeter misfit (mean / RMSE)",
-               "Sensitivity per unit base shift", "Uncertainty (σz)", "Voids interpolated", "Cell size"]
+               "Uncertainty (±1σ)", "Tonnage (net)", "2D area", "Base surface",
+               "Base elevation (min / mean / max)", "Perimeter misfit (mean / RMSE)",
+               "Sensitivity per unit base shift", "Voids interpolated", "Cell size"]
+
+
+class _Panel(QWidget):
+    """A dock's contents with a preferred size: Qt shares out a dock area's height by these, so the results
+    get the room and the volume list doesn't."""
+
+    def __init__(self, hint: QSize, parent=None):
+        super().__init__(parent)
+        self._hint = hint
+
+    def sizeHint(self):  # noqa: N802 - Qt override
+        return self._hint
 
 
 class MainWindow(QMainWindow):
+    @property
+    def surface(self):
+        return self.__dict__.get("_surface")
+
+    @surface.setter
+    def surface(self, value):
+        self.__dict__["_surface"] = value
+        if "toolbar" in self.__dict__:
+            self._update_tool_actions()
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("VolCalc — LiDAR / DEM Volume Estimation")
@@ -146,10 +176,14 @@ class MainWindow(QMainWindow):
         self._load_mode = "user"  # how the surface being loaded is applied: user | project | reload
         self._removed_cache_keys: set = set()
         self.accuracy_dialog = None
-        saved = QSettings("VolCalc", "VolCalc").value("volume_units", None)
+        saved = _prefs().value("volume_units", None)
         if isinstance(saved, str):
             saved = [saved] if saved else []
         self.volume_units = [k for k in (saved if saved is not None else DEFAULT_VOLUME_UNITS) if k in VOLUME_UNITS]
+        self.mass_unit = _prefs().value("mass_unit", "t")
+        if self.mass_unit not in MASS_UNITS:
+            self.mass_unit = "t"
+        self._unc_timer = QTimer(self, singleShot=True, interval=250, timeout=self._update_uncertainty)
 
         # central tabs: 2D map + 3D view
         self.tabs = QTabWidget()
@@ -204,8 +238,10 @@ class MainWindow(QMainWindow):
         self.list.setEditTriggers(QAbstractItemView.EditKeyPressed | QAbstractItemView.SelectedClicked)
         self.list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._list_menu)
-        pl.addWidget(self.list, 2)
+        self.list.setMinimumHeight(64)
+        pl.addWidget(self.list, 1)
         row1 = QHBoxLayout()
+        row1.setSpacing(4)
         self.btn_new = QPushButton("New Volume")
         self.btn_new.setToolTip("Click vertices on the map; double-click, right-click or Enter to close.\n"
                                 "Backspace removes the last vertex, Esc cancels.")
@@ -214,34 +250,42 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self.edit_settings)
         self.btn_del = QPushButton("Delete")
         self.btn_del.clicked.connect(self.delete_volume)
-        for b in (self.btn_new, self.btn_settings, self.btn_del):
-            row1.addWidget(b)
-        pl.addLayout(row1)
-        row2 = QHBoxLayout()
         self.btn_compute = QPushButton("Compute")
+        self.btn_compute.setToolTip("Compute the selected volumes (F5)")
         self.btn_compute.clicked.connect(self.compute_selected)
         self.btn_all = QPushButton("Compute All")
+        self.btn_all.setToolTip("Compute every volume on this site (Ctrl+F5)")
         self.btn_all.clicked.connect(self.compute_all)
-        row2.addWidget(self.btn_compute)
-        row2.addWidget(self.btn_all)
-        pl.addLayout(row2)
+        for b in (self.btn_new, self.btn_settings, self.btn_del, self.btn_compute, self.btn_all):
+            b.setMinimumWidth(0)
+            row1.addWidget(b)
+        pl.addLayout(row1)
+        panel.setMinimumWidth(470)
+
+        # results of the selected volume, and the surface's details: a panel of their own under the volumes
+        rpanel = _Panel(QSize(470, 560))
+        rl = QVBoxLayout(rpanel)
+        rl.setContentsMargins(9, 4, 9, 9)
         self.result_title = QLabel("<b>Results</b>")
-        pl.addWidget(self.result_title)
+        self.result_title.setWordWrap(True)
+        rl.addWidget(self.result_title)
         self.table = QTableWidget(len(RESULT_ROWS), 3)
         self._set_table_columns()
         self.table.setVerticalHeaderLabels(RESULT_ROWS)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        pl.addWidget(self.table, 3)
+        row_h = self.table.fontMetrics().height() + 8
+        self.table.verticalHeader().setDefaultSectionSize(row_h)
+        self.table.setMinimumHeight(row_h * 6 + 6)  # header + 5 rows whatever the docks around it do
+        rl.addWidget(self.table, 1)
         self.warn = QLabel("")
         self.warn.setWordWrap(True)
         self.warn.setStyleSheet("color:#c77700")
-        pl.addWidget(self.warn)
+        rl.addWidget(self.warn)
         self.surface_info = QLabel("No surface loaded. File ▸ Open Point Cloud / DEM… or File ▸ Open Project…")
         self.surface_info.setWordWrap(True)
         self.surface_info.setStyleSheet("color:#666")
-        pl.addWidget(self.surface_info)
-        panel.setMinimumWidth(470)
+        rl.addWidget(self.surface_info)
         # layers on top, the volumes of the active site below
         self.layers = LayersPanel()
         self.layers.toggled.connect(self._layer_toggled)
@@ -255,14 +299,24 @@ class MainWindow(QMainWindow):
         pl.setContentsMargins(9, 2, 9, 9)
         vol_head = QLabel("<b>Volumes</b>")
         pl.insertWidget(0, vol_head)
-        dock_body = QWidget()
+        dock_body = _Panel(QSize(470, 300))
         dl = QVBoxLayout(dock_body)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(0)
         dl.addWidget(holder)
         dl.addWidget(panel, 1)
         dock.setWidget(dock_body)
+        dock.setObjectName("volumes")
         self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.volumes_dock = dock
+        self.results_dock = QDockWidget("Results", self)
+        self.results_dock.setObjectName("results")
+        self.results_dock.setFeatures(QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable)
+        self.results_dock.setWidget(rpanel)
+        self.splitDockWidget(dock, self.results_dock, Qt.Vertical)
+        # the side panels run the full height; the cross-section panel goes under the map only
+        self.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)
+        self.resizeDocks([dock, self.results_dock], [45, 55], Qt.Vertical)
 
         # status bar
         self.cursor_label = QLabel("")
@@ -279,6 +333,9 @@ class MainWindow(QMainWindow):
         self.map.symbologyChanged.connect(self._map_symbology_changed)
         self.map.exclusionFinished.connect(self._exclusion_drawn)
         self.map.exclusionAction.connect(self._exclusion_action)
+        self.map.exclusionEditStarted.connect(lambda _k, label: self._checkpoint(label))
+        self.map.exclusionEdited.connect(self._exclusion_edited)
+        self.map.exclusionEditMode.connect(self._exclusion_edit_mode)
         self._cp_overlay = []  # checkpoints as drawn on the map, also shown in 3D
 
         # measure tool (docked under the volumes panel, hidden until used)
@@ -292,6 +349,18 @@ class MainWindow(QMainWindow):
         self.measure_panel.kindChosen.connect(self._measure_kind_chosen)
         self.measure_panel.clearRequested.connect(self.map.clear_measurement)
         self.map.measureChanged.connect(self.measure_panel.update_measure)
+
+        # cross-sections (docked at the bottom, hidden until used)
+        self.section_panel = SectionPanel(self)
+        self.section_dock = QDockWidget("Cross-Section", self)
+        self.section_dock.setObjectName("sections")
+        self.section_dock.setWidget(self.section_panel)
+        self.addDockWidget(Qt.BottomDockWidgetArea, self.section_dock)
+        self.section_dock.hide()
+        self.section_dock.visibilityChanged.connect(self._section_dock_visibility)
+        self.section_panel.hovered.connect(self.map.set_section_marker)
+        self.section_panel.currentChanged.connect(self._section_current)
+        self.map.sectionFinished.connect(self._section_drawn)
         self.map.measureEnded.connect(lambda: self.measure_panel.set_kind(""))
         self.map.measurementChanged.connect(self._refresh_layers_soon)
         self._layers_timer = QTimer(self)
@@ -306,6 +375,11 @@ class MainWindow(QMainWindow):
         self.contour_dialog = None
 
         self._build_menu()
+        self._build_toolbar()
+        if self.act_dark.isChecked():
+            self.map.set_dark(True)
+            self.section_panel.set_dark(True)
+        self._tab_changed(self.tabs.currentIndex())
         self._init_map_symbology()
         self._update_buttons()
         self._update_title()
@@ -315,10 +389,14 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         m = self.menuBar().addMenu("&File")
         m.addAction(QAction("&New Project…", self, shortcut=QKeySequence.New, triggered=self.new_project))
-        m.addAction(QAction("&Open Project…", self, shortcut=QKeySequence.Open, triggered=lambda: self.open_project()))
+        self.act_open_project = QAction(tool_icon("open"), "&Open Project…", self, shortcut=QKeySequence.Open,
+                                        triggered=lambda: self.open_project())
+        m.addAction(self.act_open_project)
         self.recent_menu = m.addMenu("Open &Recent")
         self.recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
-        m.addAction(QAction("&Save Project", self, shortcut=QKeySequence.Save, triggered=self.save_project))
+        self.act_save = QAction(tool_icon("save"), "&Save Project", self, shortcut=QKeySequence.Save,
+                                triggered=self.save_project)
+        m.addAction(self.act_save)
         m.addAction(QAction("Save Project &As…", self, shortcut=QKeySequence("Ctrl+Shift+S"),
                             triggered=self.save_project_as))
         gather = QAction("&Gather Data Files into Project Folder…", self, triggered=self.gather_data_files)
@@ -327,23 +405,28 @@ class MainWindow(QMainWindow):
         self.act_cache = QAction("Save Processed Surface With Project (faster opening)", self, checkable=True)
         self.act_cache.setToolTip("Writes <project>.vccache next to the project: the gridded, gap-filled surface. "
                                   "Reopening then skips reading and processing the point cloud.")
-        cache_on = QSettings("VolCalc", "VolCalc").value("save_surface_cache", True)
+        cache_on = _prefs().value("save_surface_cache", True)
         self.act_cache.setChecked(cache_on not in (False, "false", "0", 0))
-        self.act_cache.toggled.connect(lambda on: QSettings("VolCalc", "VolCalc").setValue("save_surface_cache", on))
+        self.act_cache.toggled.connect(lambda on: _prefs().setValue("save_surface_cache", on))
         m.addAction(self.act_cache)
         m.addSeparator()
         m.addAction(QAction("Open &Point Cloud / DEM…", self, shortcut=QKeySequence("Ctrl+Shift+O"),
                             triggered=lambda: self.open_surface()))
         m.addAction(QAction("&Import Perimeters (GeoJSON/SHP/GPKG/CSV)…", self, triggered=self.import_polygons))
         m.addSeparator()
-        m.addAction(QAction("Create PDF &Report…", self, shortcut=QKeySequence("Ctrl+P"), triggered=self.create_report))
-        m.addSeparator()
-        m.addAction(QAction("Export Results &CSV…", self, triggered=lambda: self.export("csv")))
-        m.addAction(QAction("Export Volumes &GeoJSON (with settings)…", self, triggered=lambda: self.export("geojson")))
-        m.addAction(QAction("Export &JSON report…", self, triggered=lambda: self.export("json")))
-        m.addAction(QAction("Export Cut/Fill &GeoTIFF (selected)…", self, triggered=lambda: self.export("tif")))
-        m.addAction(QAction("Export Perimeters && &Contours (DXF, KML, SHP, GPKG)…", self,
-                            shortcut=QKeySequence("Ctrl+Shift+E"), triggered=self.export_vectors))
+        self.act_report = QAction(tool_icon("report"), "Create PDF &Report…", self, shortcut=QKeySequence("Ctrl+P"),
+                                  triggered=self.create_report)
+        m.addAction(self.act_report)
+        xm = m.addMenu("&Export")
+        self.export_menu = xm
+        xm.addAction(QAction("Results &CSV…", self, triggered=lambda: self.export("csv")))
+        xm.addAction(QAction("Volumes &GeoJSON (with settings)…", self, triggered=lambda: self.export("geojson")))
+        xm.addAction(QAction("&JSON Report…", self, triggered=lambda: self.export("json")))
+        xm.addAction(QAction("Cut/Fill G&eoTIFF (selected)…", self, triggered=lambda: self.export("tif")))
+        xm.addSeparator()
+        xm.addAction(QAction("&Perimeters && Contours (DXF, KML, SHP, GPKG)…", self,
+                             shortcut=QKeySequence("Ctrl+Shift+E"), triggered=self.export_vectors))
+        xm.addAction(QAction("C&ontours Only…", self, triggered=lambda: self.export_contours()))
         m.addSeparator()
         m.addAction(QAction("&Quit", self, shortcut=QKeySequence.Quit, triggered=self.close))
         ed = self.menuBar().addMenu("&Edit")
@@ -357,19 +440,26 @@ class MainWindow(QMainWindow):
                              triggered=self.select_all_volumes))
         self._update_undo_actions()
         v = self.menuBar().addMenu("&View")
+        self._view_menu = v
         v.addAction(QAction("&Home", self, shortcut=QKeySequence("Ctrl+Shift+H"),
                             triggered=lambda: self.tabs.setCurrentIndex(TAB_HOME)))
         v.addSeparator()
         self.act_gl = QAction("Hardware-accelerated 2D map (OpenGL)", self, checkable=True)
         self.act_gl.setToolTip("Draw the 2D map on the graphics card. Smoother on big screens; turn it off if the "
                                "map looks wrong or flickers with your graphics driver.")
-        self.act_gl.setChecked(QSettings("VolCalc", "VolCalc").value("map_opengl", False) in (True, "true", 1, "1"))
+        self.act_gl.setChecked(_prefs().value("map_opengl", False) in (True, "true", 1, "1"))
         self.act_gl.toggled.connect(self._toggle_gl)
         v.addAction(self.act_gl)
         if self.act_gl.isChecked() and not self.map.use_opengl(True):
             self.act_gl.blockSignals(True)  # no OpenGL here: keep the setting for other sessions, show it off
             self.act_gl.setChecked(False)
             self.act_gl.blockSignals(False)
+        self.act_dark = QAction("Dark Map Background", self, checkable=True)
+        self.act_dark.setToolTip("A dark frame around the surface on the map and behind cross-section profiles "
+                                 "(the old look). Off: light, like the rest of the window.")
+        self.act_dark.setChecked(_prefs().value("dark_plots", False) in (True, "true", 1, "1"))
+        self.act_dark.toggled.connect(self._set_dark_plots)
+        v.addAction(self.act_dark)
         v.addSeparator()
         self.act_colour = QAction("Colour hillshade", self, checkable=True, triggered=self._colour_hillshade_toggled)
         v.addAction(self.act_colour)
@@ -384,6 +474,16 @@ class MainWindow(QMainWindow):
         um.addSeparator()
         note = um.addAction("The native unit (from the CRS) is always shown first")
         note.setEnabled(False)
+        mm = v.addMenu("&Mass Unit (tonnage)")
+        grp = QActionGroup(self)
+        self.mass_actions = {}
+        for key, (label, _t) in MASS_UNITS.items():
+            act = QAction({"t": "Tonnes (metric, t)", "ton": "US tons (short, 2000 lb)"}.get(key, label), self,
+                          checkable=True, checked=key == self.mass_unit)
+            act.triggered.connect(lambda _c=False, k=key: self._set_mass_unit(k))
+            grp.addAction(act)
+            mm.addAction(act)
+            self.mass_actions[key] = act
         self.act_contours = QAction("&Contours", self, checkable=True, shortcut=QKeySequence("Ctrl+Shift+C"),
                                     triggered=self._toggle_contours)
         self.act_contours.setToolTip("Show contour lines on the map (Tools ▸ Contours… sets the interval)")
@@ -396,20 +496,32 @@ class MainWindow(QMainWindow):
         v.addAction(QAction("Zoom to surface", self, shortcut="Home",
                             triggered=lambda: self.surface and self.map.zoom_to(self.surface.bounds, 0.0)))
         tm = self.menuBar().addMenu("&Tools")
-        tm.addAction(QAction("&Accuracy Assessment (GCPs / Checkpoints)…", self, shortcut=QKeySequence("Ctrl+Shift+A"),
-                             triggered=self.open_accuracy))
+        self.act_accuracy = QAction(tool_icon("accuracy"), "&Accuracy Assessment (GCPs / Checkpoints)…", self,
+                                    shortcut=QKeySequence("Ctrl+Shift+A"), triggered=self.open_accuracy)
+        tm.addAction(self.act_accuracy)
         self.act_show_cps = QAction("Show &Checkpoints on Map", self, checkable=True, checked=True,
                                     triggered=self._toggle_checkpoints)
         tm.addAction(self.act_show_cps)
         tm.addSeparator()
-        self.act_measure = QAction("&Measure", self, checkable=True, shortcut="M", triggered=self._toggle_measure)
+        self.act_measure = QAction(tool_icon("measure"), "&Measure", self, checkable=True, shortcut="M",
+                                   triggered=self._toggle_measure)
         self.act_measure.setToolTip("Distances, areas, elevations and slopes on the surface")
         tm.addAction(self.act_measure)
+        self.act_sections = QAction("Cross-&Sections", self, checkable=True, shortcut=QKeySequence("Ctrl+Shift+X"),
+                                    triggered=self._toggle_sections)
+        self.act_sections.setToolTip("Profiles of the surface and the volumes' bases along section lines")
+        tm.addAction(self.act_sections)
+        self.act_draw_section = QAction(tool_icon("section"), "&Draw Cross-Section", self, shortcut="S",
+                                        triggered=self.new_section)
+        self.act_draw_section.setToolTip("Draw a section line on the map; its profile opens below the map")
+        tm.addAction(self.act_draw_section)
         tm.addAction(QAction("C&ontours…", self, triggered=self.open_contours))
-        tm.addAction(QAction("Export Co&ntours…", self, triggered=lambda: self.export_contours()))
         tm.addSeparator()
         em = tm.addMenu("&Exclusion Areas")
-        em.addAction(QAction("&Draw Exclusion Area", self, shortcut="X", triggered=self.new_exclusion))
+        self.act_new_exclusion = QAction(tool_icon("exclusion"), "&Draw Exclusion Area", self, shortcut="X",
+                                         triggered=self.new_exclusion)
+        self.act_new_exclusion.setToolTip("Draw an area to leave out of the surface (vehicles, buildings…)")
+        em.addAction(self.act_new_exclusion)
         em.addAction(QAction("&Import Exclusion Areas (GeoJSON/SHP/GPKG/CSV)…", self, triggered=self.import_exclusions))
         em.addAction(QAction("&Remove All Exclusion Areas…", self, triggered=self.remove_all_exclusions))
         em.addSeparator()
@@ -439,10 +551,17 @@ class MainWindow(QMainWindow):
             tool_menu.addAction(a)
         self.btn_site_menu.setMenu(tool_menu)
         vol = self.menuBar().addMenu("&Volume")
-        vol.addAction(QAction("&New Volume", self, shortcut="N", triggered=self.new_volume))
-        vol.addAction(QAction("&Compute Selected", self, shortcut="F5", triggered=self.compute_selected))
-        vol.addAction(QAction("Compute &All", self, shortcut="Ctrl+F5", triggered=self.compute_all))
+        self.act_new_volume = QAction(tool_icon("volume"), "&New Volume", self, shortcut="N", triggered=self.new_volume)
+        self.act_new_volume.setToolTip("Draw a stockpile perimeter on the map")
+        self.act_compute = QAction(tool_icon("compute"), "&Compute Selected", self, shortcut="F5",
+                                   triggered=self.compute_selected)
+        self.act_compute_all = QAction(tool_icon("compute_all"), "Compute &All", self, shortcut="Ctrl+F5",
+                                       triggered=self.compute_all)
+        vol.addAction(self.act_new_volume)
+        vol.addAction(self.act_compute)
+        vol.addAction(self.act_compute_all)
         vol.addAction(QAction("&Settings…", self, shortcut="Ctrl+E", triggered=self.edit_settings))
+        vol.addAction(QAction("&Material && Density…", self, shortcut="Ctrl+M", triggered=self.edit_material))
         vol.addAction(QAction("&Rename", self, shortcut="F2", triggered=self.rename_volume))
         vol.addAction(QAction("D&uplicate", self, shortcut="Ctrl+D", triggered=self.duplicate_volume))
         vol.addAction(QAction("&Delete", self, shortcut=QKeySequence.Delete, triggered=self.delete_volume))
@@ -678,6 +797,14 @@ class MainWindow(QMainWindow):
                           "zoom to or delete it.", removable=True) for a in st.exclusions]
             out.append(Layer("exclusions", "Exclusion areas", f"{len(st.exclusions)}" + (f" ({off} off)" if off else ""),
                              self.map.show_exclusions, "Tick: show them on the map", removable=True, children=kids))
+        if st.sections:
+            xyu = getattr(getattr(self, 'units', None), 'xy_name', '')
+            kids = [Layer("section", x.name, f"{x.length:,.1f} {xyu}", None,
+                          "Double-click to show its profile; right-click to rename or delete it", removable=True)
+                    for x in st.sections]
+            out.append(Layer("sections", "Cross-sections", f"{len(st.sections)}", self.map.show_sections,
+                             "Tick: show the section lines on the map (Tools ▸ Cross-Sections shows the profiles)",
+                             removable=True, children=kids))
         npts = len(self.accuracy_data().get("points", []))
         if npts:
             out.append(Layer("checkpoints", "Checkpoints", f"{npts} points", self.map.show_checkpoints,
@@ -698,6 +825,7 @@ class MainWindow(QMainWindow):
         m.addAction("Exclusion area (draw)", self.new_exclusion).setEnabled(have)
         m.addAction("Exclusion areas from a file…", self.import_exclusions).setEnabled(have)
         m.addAction("Measurement", lambda: self.act_measure.isChecked() or self.act_measure.trigger()).setEnabled(have)
+        m.addAction("Cross-section (draw)", self.new_section).setEnabled(have)
         m.addAction("Checkpoints (accuracy assessment)…", self.open_accuracy).setEnabled(have)
         m.addAction("Volume (draw)", self.new_volume).setEnabled(have)
         return m
@@ -713,7 +841,7 @@ class MainWindow(QMainWindow):
         self._set_dirty(True)
 
     def _layer_toggled(self, key: str, k: int, on: bool):
-        if key in ("surface", "volumes", "measurement"):
+        if key in ("surface", "volumes", "measurement") or (key == "sections" and k < 0):
             self.map.set_layer_visible(key, on)
         elif key == "contours":
             self.act_contours.setChecked(on)
@@ -730,6 +858,11 @@ class MainWindow(QMainWindow):
             self._toggle_checkpoints(on)
 
     def _layer_activated(self, key: str, k: int):
+        if key == "sections" and k >= 0:
+            self._show_section_dock()
+            self.section_panel.refresh()
+            self.section_panel.set_current(k)
+            return
         if key == "contours":
             self.open_contours()
         elif key == "exclusions" and k >= 0:
@@ -758,6 +891,14 @@ class MainWindow(QMainWindow):
         elif key == "measurement":
             self.map.clear_measurement()
             self.measure_panel.show_rows([])
+        elif key == "sections" and k >= 0:
+            self.delete_section(k)
+        elif key == "sections" and self.section_list():
+            if QMessageBox.question(self, "Cross-sections", f"Remove all {len(self.section_list())} "
+                                    "cross-sections of this site?") == QMessageBox.Yes:
+                self._checkpoint("Remove cross-sections")
+                self.section_list().clear()
+                self._sections_changed()
 
     def _layer_menu(self, key: str, k: int, pos):
         from ..symbology import MAP_MODES, available_map_modes
@@ -776,6 +917,16 @@ class MainWindow(QMainWindow):
         elif key == "volumes":
             m.addAction("New Volume", self.new_volume)
             m.addAction("Compute All", self.compute_all)
+        elif key == "sections" and k >= 0:
+            m.addAction("Show profile", lambda: self._layer_activated("sections", k))
+            m.addAction("Rename…", lambda: self.rename_section(k))
+            m.addSeparator()
+            m.addAction("Delete", lambda: self.delete_section(k))
+        elif key == "sections":
+            m.addAction("Draw Cross-Section", self.new_section)
+            m.addAction("Show the profiles", lambda: self.act_sections.isChecked() or self.act_sections.trigger())
+            m.addSeparator()
+            m.addAction("Remove All Cross-Sections…", lambda: self._layer_remove("sections", -1))
         elif key == "contours":
             m.addAction("Contour settings…", self.open_contours)
             m.addAction("Export contours…", lambda: self.export_contours())
@@ -786,6 +937,9 @@ class MainWindow(QMainWindow):
             m.addAction("Zoom to", lambda: self._layer_activated("exclusions", k))
             m.addAction("Turn off (keep the outline)" if a.enabled else "Turn on",
                         lambda: self._exclusion_action(k, "toggle"))
+            ed = m.addAction("Edit Outline", lambda: self._exclusion_action(k, "edit"))
+            if a.polygon.geom_type != "Polygon":
+                ed.setEnabled(False)
             m.addAction("Rename…", lambda: self._exclusion_action(k, "rename"))
             m.addSeparator()
             m.addAction("Delete", lambda: self._exclusion_action(k, "delete"))
@@ -925,6 +1079,34 @@ class MainWindow(QMainWindow):
         self._exclusions_changed(f"{area.name} added: the surface inside it is interpolated from the ground around it.",
                                  poly)
 
+    def _exclusion_edit_mode(self, k: int):
+        ex = self.sites[self.active].exclusions
+        if 0 <= k < len(ex):
+            self.tabs.setCurrentIndex(TAB_MAP)
+            self.statusBar().showMessage(
+                f"Editing {ex[k].name}: drag a vertex · drag a hollow handle (or double-click an edge) to add one · "
+                "right-click or Ctrl+click a vertex to delete it · Esc, Enter or click outside when done")
+        else:
+            self.statusBar().clearMessage()
+
+    def _exclusion_edited(self, k: int, before):
+        """An exclusion outline was edited on the map: tidy it, rebuild the surface, recompute what it touches."""
+        import shapely
+
+        ex = self.sites[self.active].exclusions
+        if not 0 <= k < len(ex):
+            return
+        a = ex[k]
+        poly = a.polygon
+        if not poly.is_valid:  # e.g. an edge dragged across another
+            fixed = shapely.make_valid(poly)
+            parts = [g for g in shapely.get_parts(fixed) if g.geom_type == "Polygon" and g.area > 0]
+            if parts:
+                a.polygon = max(parts, key=lambda g: g.area)
+        changed = a.polygon if before is None else a.polygon.union(before)
+        self._exclusions_changed(f"{a.name} outline changed.", changed)
+        self._refresh_layers_soon()
+
     def _exclusion_action(self, k: int, action: str):
         ex = self.sites[self.active].exclusions
         if not 0 <= k < len(ex):
@@ -938,6 +1120,10 @@ class MainWindow(QMainWindow):
                 self.map.set_exclusions(ex)
                 self._set_dirty(True)
                 self._refresh_layers_soon()
+            return
+        if action == "edit":
+            self.tabs.setCurrentIndex(TAB_MAP)
+            self.map.edit_exclusion(k)
             return
         if action == "toggle":
             self._checkpoint("Turn exclusion area " + ("off" if a.enabled else "on"))
@@ -1006,11 +1192,14 @@ class MainWindow(QMainWindow):
             act = em.addAction(f"{a.name}  ({a.polygon.area:,.1f} {getattr(getattr(self, 'units', None), 'area_label', '')})")
             act.setCheckable(True)
             act.setChecked(a.enabled)
-            act.setToolTip("Tick to use the area; right-click it on the map to rename or delete it")
+            act.setToolTip("Tick to use the area; on the map, double-click it to edit its outline, or right-click "
+                           "it to rename or delete it")
             act.triggered.connect(lambda _on, k=k: self._exclusion_action(k, "toggle"))
 
     def _toggle_exclusions_shown(self, on):
         self.map.show_exclusions = bool(on)
+        if not on:
+            self.map.stop_exclusion_edit()
         self.map.refresh()
         self._refresh_layers_soon()
 
@@ -1023,7 +1212,7 @@ class MainWindow(QMainWindow):
             on = False
             self.statusBar().showMessage("OpenGL isn't available on this computer; the 2D map stays on the "
                                          "standard renderer.", 8000)
-        QSettings("VolCalc", "VolCalc").setValue("map_opengl", bool(on))
+        _prefs().setValue("map_opengl", bool(on))
 
     def _toggle_contours(self, on):
         self.contours_shown = bool(on)
@@ -1124,7 +1313,7 @@ class MainWindow(QMainWindow):
     def _init_map_symbology(self):
         """Start with the last-used map symbology."""
         try:
-            st = json.loads(QSettings("VolCalc", "VolCalc").value("map_style", "{}"))
+            st = json.loads(_prefs().value("map_style", "{}"))
         except (TypeError, ValueError):
             st = {}
         self.map.set_symbology(st)
@@ -1147,7 +1336,7 @@ class MainWindow(QMainWindow):
     def _map_symbology_changed(self, style: dict):
         self._sync_colour_action()
         self._refresh_layers_soon()
-        QSettings("VolCalc", "VolCalc").setValue("map_style", json.dumps(style))
+        _prefs().setValue("map_style", json.dumps(style))
         if self.view3d is not None and self.view3d.ok:
             self.view3d.set_hillshade_colour(self.act_colour.isChecked())
         if self.project_path or self.items:
@@ -1268,6 +1457,8 @@ class MainWindow(QMainWindow):
 
     def _after_site_change(self):
         self.map.set_exclusions(self.sites[self.active].exclusions)
+        self.section_panel.refresh(keep=False)
+        self.map.set_sections(self.section_list(), self.section_panel.current())
         self._refresh_layers_soon()
         self._evict_surfaces()
         self._sync_site_combo()
@@ -1297,6 +1488,146 @@ class MainWindow(QMainWindow):
     def set_accuracy_data(self, d: dict):
         self.sites[self.active].accuracy = d
         self._set_dirty(True)
+        self._unc_timer.start()  # volume uncertainties follow the site's RMSEV
+
+    # ------------------------------------------------------------------ cross-sections
+    def section_list(self) -> list:
+        return self.sites[self.active].sections
+
+    def _show_section_dock(self):
+        first = not self.section_dock.isVisible() and not getattr(self, "_section_dock_sized", False)
+        self.section_dock.show()
+        self.section_dock.raise_()
+        if first:  # a third of the window, leaving the map the larger part
+            self._section_dock_sized = True
+            self.resizeDocks([self.section_dock], [max(220, self.height() // 3)], Qt.Vertical)
+
+    def _toggle_sections(self, on):
+        if on:
+            self._show_section_dock()
+            self.section_panel.refresh()
+            if not self.section_list() and self.surface is not None:
+                self.new_section()
+        else:
+            self.section_dock.hide()
+
+    def _section_dock_visibility(self, visible):
+        self.act_sections.blockSignals(True)
+        self.act_sections.setChecked(visible)
+        self.act_sections.blockSignals(False)
+        if not visible:
+            self.map.set_section_marker(None)
+
+    def new_section(self):
+        if self.surface is None:
+            self.statusBar().showMessage("Load a surface first.", 4000)
+            return
+        if not self.section_dock.isVisible():
+            self._show_section_dock()
+            self.section_panel.refresh()
+        self.tabs.setCurrentIndex(TAB_MAP)
+        self.map.start_drawing("section")
+        self.statusBar().showMessage("Cross-section: click points along the line, double-click or Enter to finish, "
+                                     "Esc to cancel.", 8000)
+
+    def _section_drawn(self, pts):
+        secs = self.section_list()
+        self._checkpoint("Draw cross-section")
+        secs.append(Section(next_name(s_.name for s_ in secs), [list(map(float, p)) for p in pts]))
+        self._sections_changed(select=len(secs) - 1)
+        self.statusBar().showMessage(f"Cross-section {secs[-1].name} added.", 4000)
+
+    def rename_section(self, i: int):
+        secs = self.section_list()
+        if not 0 <= i < len(secs):
+            return
+        from PySide6.QtWidgets import QInputDialog
+
+        name, ok = QInputDialog.getText(self, "Rename cross-section", "Name (e.g. A–A′):", text=secs[i].name)
+        name = name.strip()
+        if not ok or not name or name == secs[i].name:
+            return
+        self._checkpoint("Rename cross-section")
+        secs[i] = Section(name, secs[i].coords)
+        self._sections_changed(select=i)
+
+    def delete_section(self, i: int):
+        secs = self.section_list()
+        if not 0 <= i < len(secs):
+            return
+        self._checkpoint("Delete cross-section")
+        del secs[i]
+        self._sections_changed(select=min(i, len(secs) - 1))
+
+    def _sections_changed(self, select: int = -1):
+        self._set_dirty(True)
+        self.section_panel.refresh()
+        if select >= 0:
+            self.section_panel.set_current(select)
+        self.map.set_sections(self.section_list(), self.section_panel.current())
+        self._refresh_layers_soon()
+
+    def _section_current(self, i: int):
+        if self.map.current_section != i:
+            self.map.set_sections(self.section_list(), i)
+
+    # ------------------------------------------------------------------ uncertainty / tonnage
+    def _site_sigma(self, st=None):
+        """(RMSEV, n) of the site's open-terrain checkpoints, or None."""
+        st = st or self.sites[self.active]
+        return site_sigma_z(st.surface if st is not self.sites[self.active] else self.surface, st.accuracy)
+
+    @staticmethod
+    def _sigma_source(sig) -> str:
+        return f"accuracy assessment, RMSEV of {sig[1]} checkpoint{'s' if sig[1] != 1 else ''}" if sig else ""
+
+    def _update_uncertainty(self):
+        """Re-apply the site's RMSEV to volumes without their own σz (no recompute needed)."""
+        sig = self._site_sigma()
+        changed = False
+        for it in self.items:
+            r = it.result
+            if r is None or it.settings.sigma_z:
+                continue
+            old = (r.uncertainty or {}).get("total")
+            r.set_uncertainty(sig[0] if sig else None, self._sigma_source(sig))
+            changed |= old != (r.uncertainty or {}).get("total")
+        if changed:
+            self._show_result(self.list.currentRow())
+
+    def _set_mass_unit(self, key: str, remember: bool = True):
+        self.mass_unit = key if key in MASS_UNITS else "t"
+        for k, a in getattr(self, "mass_actions", {}).items():
+            a.blockSignals(True)
+            a.setChecked(k == self.mass_unit)
+            a.blockSignals(False)
+        if remember:
+            _prefs().setValue("mass_unit", self.mass_unit)
+        self._show_result(self.list.currentRow())
+
+    def _fmt_mass(self, tonnes) -> str:
+        return f"{mass(tonnes, self.mass_unit):,.1f} {mass_label(self.mass_unit)}"
+
+    def edit_material(self):
+        rows = self.selected_rows() or ([self.list.currentRow()] if self.list.currentRow() >= 0 else [])
+        if not rows:
+            return
+        first = self.items[rows[0]].settings
+        dlg = MaterialDialog(len(rows), first.material, first.density, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        material, density = dlg.values()
+        if all(self.items[r].settings.material == material and self.items[r].settings.density == density
+               for r in rows):
+            return
+        self._checkpoint("Set material")
+        for r in rows:
+            it = self.items[r]
+            it.settings = replace(it.settings, material=material, density=density)
+            if it.result is not None:  # tonnage needs no recompute
+                it.result.set_density(density, material)
+        self._set_dirty(True)
+        self._refresh_all()
 
     def _toggle_checkpoints(self, on):
         self.map.show_checkpoints = bool(on)
@@ -1665,6 +1996,7 @@ class MainWindow(QMainWindow):
         else:
             menu.addAction(f"Compute {n} volumes\tF5", self.compute_selected)
             menu.addAction(f"Zoom to {n} volumes\tZ", self._zoom_selected)
+        menu.addAction("Material && Density…\tCtrl+M", self.edit_material)
         exp = menu.addMenu("Export selected" if n > 1 else "Export this volume")
         self._add_selected_export_menu(exp)
         menu.addSeparator()
@@ -1697,7 +2029,54 @@ class MainWindow(QMainWindow):
         self._set_dirty(True)
         self.compute(idx)
 
+    def _set_dark_plots(self, dark: bool):
+        _prefs().setValue("dark_plots", bool(dark))
+        self.map.set_dark(dark)
+        self.section_panel.set_dark(dark)
+
+    def _build_toolbar(self):
+        """The main tools, above the map and panels (View ▸ Toolbar hides it)."""
+        tb = QToolBar("Toolbar", self)
+        tb.setObjectName("toolbar")
+        tb.setMovable(False)
+        tb.setIconSize(QSize(22, 22))
+        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        labels = {self.act_open_project: "Open", self.act_save: "Save", self.act_new_volume: "New Volume",
+                  self.act_new_exclusion: "Exclusion", self.act_measure: "Measure",
+                  self.act_draw_section: "Cross-Section", self.act_compute: "Compute",
+                  self.act_compute_all: "Compute All", self.act_accuracy: "Accuracy", self.act_report: "Report"}
+        groups = [(self.act_open_project, self.act_save),
+                  (self.act_new_volume, self.act_new_exclusion, self.act_measure, self.act_draw_section),
+                  (self.act_compute, self.act_compute_all),
+                  (self.act_accuracy, self.act_report)]
+        for g, acts in enumerate(groups):
+            if g:
+                tb.addSeparator()
+            for a in acts:
+                plain = a.text().replace("&&", "\0").replace("&", "").replace("\0", "&").rstrip("…")
+                tip = a.toolTip() if a.toolTip() and a.toolTip() != a.text().replace("&", "") else plain
+                keys = a.shortcut().toString(QKeySequence.NativeText)
+                a.setIconText(labels[a])  # the toolbar's short label; menus keep the full name
+                a.setToolTip(f"{tip} ({keys})" if keys else tip)
+                tb.addAction(a)
+        self.addToolBar(Qt.TopToolBarArea, tb)
+        self.toolbar = tb
+        act = tb.toggleViewAction()
+        act.setText("&Toolbar")
+        self._view_menu.insertAction(self._view_menu.actions()[1], act)
+        self._update_tool_actions()
+
+    def _update_tool_actions(self):
+        """Tools that work on the surface are greyed out until there is one; Compute needs a selection."""
+        has = self.surface is not None
+        for a in (self.act_new_volume, self.act_new_exclusion, self.act_measure, self.act_draw_section,
+                  self.act_compute_all, self.act_accuracy):
+            a.setEnabled(has)
+        self.act_compute.setEnabled(has and len(self.selected_rows()) > 0)
+
     def _update_buttons(self):
+        if "toolbar" in self.__dict__:
+            self._update_tool_actions()
         n = len(self.selected_rows())
         self.btn_settings.setEnabled(self.list.currentRow() >= 0 and n <= 1)
         self.btn_del.setEnabled(n > 0)
@@ -1729,13 +2108,15 @@ class MainWindow(QMainWindow):
             else:
                 self._refresh_all()
 
-    def compute(self, i, refresh=True, errors=None):
+    def compute(self, i, refresh=True, errors=None, sigma=None):
         if self.surface is None or i is None or i < 0 or i >= len(self.items):
             return
         it = self.items[i]
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            it.result = compute_volume(self.surface, it.polygon, it.settings, name=it.name)
+            sig = self._site_sigma() if sigma is None else sigma
+            it.result = compute_volume(self.surface, it.polygon, it.settings, name=it.name,
+                                       site_sigma_z=sig[0] if sig else None, sigma_source=self._sigma_source(sig))
         except Exception as e:  # noqa: BLE001
             it.result = None
             if errors is None:
@@ -1749,8 +2130,9 @@ class MainWindow(QMainWindow):
 
     def compute_all(self, quiet=False):
         errors = []
+        sig = self._site_sigma() or ()
         for i in range(len(self.items)):
-            self.compute(i, refresh=False, errors=errors)
+            self.compute(i, refresh=False, errors=errors, sigma=sig)
         self._refresh_all()
         if errors and not quiet:
             QMessageBox.warning(self, "Compute failed", "\n".join(errors))
@@ -1789,6 +2171,8 @@ class MainWindow(QMainWindow):
             self._sync_site_combo()  # volume count in the site list
         self._set_map_items()
         self._show_result(self.list.currentRow())
+        if self.section_dock.isVisible():  # bases changed: redraw the profile (cached when nothing changed)
+            self.section_panel.refresh()
         if self.tabs.currentIndex() == TAB_3D:
             self._update_3d()
         else:
@@ -1806,7 +2190,10 @@ class MainWindow(QMainWindow):
         total = sum(x.net_conv[uk] for x in res) if uk else sum(x.net for x in res)
         label = VOLUME_UNITS[uk][0] if uk else res[0].units["volume_label"]
         missing = len(rows) - len(res)
+        tons = [x.tonnage for x in res if x.tonnage is not None]
         return (f"<br>{len(rows)} selected — total net {total:,.1f} {label}"
+                + (f", {self._fmt_mass(sum(tons))}" + (f" ({len(res) - len(tons)} without density)"
+                                                         if len(tons) < len(res) else "") if tons else "")
                 + (f" ({missing} not computed)" if missing else ""))
 
     def _show_result(self, i):
@@ -1834,29 +2221,50 @@ class MainWindow(QMainWindow):
         put(0, f"{r.cut:,.2f}", *[f"{r.cut_conv[k]:,.2f}" for k in units])
         put(1, f"{r.fill:,.2f}", *[f"{r.fill_conv[k]:,.2f}" for k in units])
         put(2, f"{r.net:,.2f}", *[f"{r.net_conv[k]:,.2f}" for k in units])
+        un = r.uncertainty
+        if un:
+            put(3, f"±{un['total']:,.1f}", *[f"±{un['total'] * r.net_conv[k] / r.net:,.1f}" if r.net else ""
+                                               for k in units])
+            for c in range(1 + len(units)):
+                cell = self.table.item(3, c)
+                if cell is not None:
+                    cell.setToolTip(f"1σ; 95 %: ±{un['total_95']:,.1f} {u['volume_label']}")
+        else:
+            put(3, "—  needs checkpoints or σz")
+            self.table.item(3, 0).setToolTip("Load surveyed checkpoints (Tools ▸ Accuracy Assessment) or set σz "
+                                             "(Volume ▸ Settings ▸ Advanced)")
+        if r.tonnage is not None:
+            t = self._fmt_mass(r.tonnage)
+            if un and un.get("tonnage") is not None:
+                t += f" ± {mass(un['tonnage'], self.mass_unit):,.1f}"
+            put(4, t + f"   ({r.material + ', ' if r.material else ''}{r.density:g} t/m³)")
+        else:
+            put(4, "—  no density (Ctrl+M)")
+            self.table.item(4, 0).setToolTip("Volume ▸ Material & Density… (Ctrl+M)")
         a_m2 = r.polygon_area * u["xy_to_m"] ** 2
-        put(3, f"{r.polygon_area:,.2f} {u['area_label']}  ({a_m2:,.2f} m²)")
-        put(4, r.base_label)
+        put(5, f"{r.polygon_area:,.2f} {u['area_label']}  ({a_m2:,.2f} m²)")
+        put(6, r.base_label)
         bs = r.base_stats
         if r.base_method == "custom":
-            put(5, f"{r.base_surface.constant:,.3f}")
+            put(7, f"{r.base_surface.constant:,.3f}")
         else:
-            put(5, f"{bs['perimeter_z_min']:,.2f} / {bs['perimeter_z_mean']:,.2f} / {bs['perimeter_z_max']:,.2f}")
-        put(6, f"{r.perimeter_misfit_mean:+.3f} / {r.perimeter_misfit_rmse:.3f} {u['z']}")
+            put(7, f"{bs['perimeter_z_min']:,.2f} / {bs['perimeter_z_mean']:,.2f} / {bs['perimeter_z_max']:,.2f}")
+        put(8, f"{r.perimeter_misfit_mean:+.3f} / {r.perimeter_misfit_rmse:.3f} {u['z']}")
         conv = r.volume_per_unit_base_shift * u["xy_to_m"] ** 2 * u["z_to_m"]
         if units:
             k = units[0]
             extra_u = f" ({conv / VOLUME_UNITS[k][2]:,.1f} {VOLUME_UNITS[k][0]})"
         else:
             extra_u = ""
-        put(7, f"{r.volume_per_unit_base_shift:,.1f} {u['volume_label']}{extra_u} per 1 {u['z']}")
-        if r.uncertainty_systematic is not None:
-            put(8, f"±{r.uncertainty_systematic:,.1f} sys / ±{r.uncertainty_random:,.2f} rnd")
-        else:
-            put(8, "set σz in Settings ▸ Advanced")
-        put(9, f"{r.void_pct:.2f} %")
-        put(10, f"{r.cell_size:g} {u['xy']}")
+        put(9, f"{r.volume_per_unit_base_shift:,.1f} {u['volume_label']}{extra_u} per 1 {u['z']}")
+        put(10, f"{r.void_pct:.2f} %")
+        put(11, f"{r.cell_size:g} {u['xy']}")
         extra = []
+        if un:
+            extra.append(f"Uncertainty ±{un['total']:,.1f} {u['volume_label']} (1σ), ±{un['total_95']:,.1f} (95 %)"
+                         + (f" = ±{un['pct']:.1f} % of the net volume" if un["pct"] is not None else "")
+                         + f", from σz = {un['sigma_z']:.3f} {u['z']} ({un['source']})"
+                         + f"; surface ±{un['surface']:,.1f}, base fit ±{un['base']:,.1f} {u['volume_label']}")
         if u.get("z_assumed"):
             extra.append(f"Vertical unit assumed = {u['z']} (change in Settings ▸ Advanced)")
         if "plane_rmse" in bs:
@@ -1873,6 +2281,16 @@ class MainWindow(QMainWindow):
                 self.view3d.reset_view(bounds)
 
     def _tab_changed(self, idx):
+        if "results_dock" in self.__dict__:  # the Home page has no use for the volume panels: give it the room
+            docks = [self.volumes_dock, self.results_dock]
+            home = idx == TAB_HOME
+            if home and self.results_dock.isVisible():
+                self._dock_split = [d.height() for d in docks]  # Qt forgets the split while they're hidden
+            for d in docks:
+                d.setVisible(not home)
+            if not home:
+                split = getattr(self, "_dock_split", None) or [300, 560]
+                QTimer.singleShot(0, lambda: self.resizeDocks(docks, split, Qt.Vertical))
         if idx == TAB_3D:
             self._update_3d()
         elif idx == TAB_HOME:
@@ -1914,13 +2332,13 @@ class MainWindow(QMainWindow):
 
     def _saved_3d_style(self) -> dict:
         try:
-            return json.loads(QSettings("VolCalc", "VolCalc").value("style3d", "{}"))
+            return json.loads(_prefs().value("style3d", "{}"))
         except (TypeError, ValueError):
             return {}
 
     def _style3d_changed(self, style: dict):
         """Remember the 3D display style (also the default for new projects) and mark the project changed."""
-        QSettings("VolCalc", "VolCalc").setValue("style3d", json.dumps(style))
+        _prefs().setValue("style3d", json.dumps(style))
         if self._view3d_state is None:
             self._view3d_state = {}
         self._view3d_state["style3d"] = style
@@ -1950,7 +2368,8 @@ class MainWindow(QMainWindow):
     def _snapshot(self):
         return ([(it.name, it.polygon, replace(it.settings), replace(it.display), it.visible, it.result,
                   it.last_result) for it in self.items], self.list.currentRow(),
-                [replace(a) for a in self.sites[self.active].exclusions])
+                [replace(a) for a in self.sites[self.active].exclusions],
+                [Section.from_dict(x.to_dict()) for x in self.sites[self.active].sections])
 
     def _checkpoint(self, label: str):
         self._undo.append((label, self._snapshot()))
@@ -1977,6 +2396,9 @@ class MainWindow(QMainWindow):
         if len(snap) > 2 and [a.to_dict() for a in snap[2]] != [a.to_dict() for a in st_.exclusions]:
             st_.exclusions = [replace(a) for a in snap[2]]
             self._apply_exclusion_surface()  # the snapshot's results were computed with these areas
+        if len(snap) > 3 and [x.to_dict() for x in snap[3]] != [x.to_dict() for x in st_.sections]:
+            st_.sections = [Section.from_dict(x.to_dict()) for x in snap[3]]
+            self._sections_changed(select=min(self.section_panel.current(), len(st_.sections) - 1))
         self._clear_volumes()
         for name, poly, st, disp, vis, res, last in state:
             self._add_item(VolumeItem(name, poly, replace(st), replace(disp), res, vis, last), compute=False,
@@ -2031,7 +2453,7 @@ class MainWindow(QMainWindow):
             act.setChecked(k in self.volume_units)
             act.blockSignals(False)
         if remember:
-            QSettings("VolCalc", "VolCalc").setValue("volume_units", list(self.volume_units))
+            _prefs().setValue("volume_units", list(self.volume_units))
         self._set_table_columns()
         self.map.refresh()
         self._show_result(self.list.currentRow())
@@ -2139,6 +2561,7 @@ class MainWindow(QMainWindow):
         v = {"colour_hillshade": self.act_colour.isChecked(), "map_style": self.map.symbology(),
              "contours": dict(self.contour_settings.to_dict(), show=self.contours_shown, layer=self.contour_layer),
              "volume_units": list(self.volume_units),
+             "mass_unit": self.mass_unit,
              "report": self.report_meta, "tab": 1 if self.tabs.currentIndex() == TAB_3D else 0}
         if self.view3d is not None and self.view3d.ok:
             v["tilt_locked"] = self.view3d.chk_lock.isChecked()
@@ -2180,6 +2603,8 @@ class MainWindow(QMainWindow):
             self.report_meta = v["report"]
         if isinstance(v.get("volume_units"), list):
             self._set_units([k for k in v["volume_units"] if k in VOLUME_UNITS], remember=False)
+        if v.get("mass_unit") in MASS_UNITS:
+            self._set_mass_unit(v["mass_unit"], remember=False)
         if v.get("tab") in (0, 1):  # 0 = 2D map, 1 = 3D view
             self.tabs.setCurrentIndex(TAB_MAP + v["tab"])
 
@@ -2211,13 +2636,13 @@ class MainWindow(QMainWindow):
         if self.project_path:
             d = os.path.dirname(self.project_path)
             return os.path.dirname(d) if is_project_folder(self.project_path) else d
-        last = QSettings("VolCalc", "VolCalc").value("project_location", "")
+        last = _prefs().value("project_location", "")
         if last and os.path.isdir(last):
             return last
         return self._last_dir() or os.path.expanduser("~")
 
     def _folder_prefs(self) -> dict:
-        qs = QSettings("VolCalc", "VolCalc")
+        qs = _prefs()
         on = lambda key: qs.value(key, True) not in (False, "false", "0", 0)  # noqa: E731
         return {"make_folder": on("make_project_folder"), "copy_data": on("copy_project_data")}
 
@@ -2226,7 +2651,7 @@ class MainWindow(QMainWindow):
 
     def _save_with_dialog(self, dlg) -> bool:
         """Create the project folder, copy the data files into it if asked, then save the project there."""
-        qs = QSettings("VolCalc", "VolCalc")
+        qs = _prefs()
         qs.setValue("make_project_folder", dlg.make_folder())
         if dlg.make_folder():
             qs.setValue("copy_project_data", dlg.chk_copy.isChecked())
@@ -2301,7 +2726,7 @@ class MainWindow(QMainWindow):
         self._unresolved_surface = st.unresolved
         if self.report_meta and new(self.report_meta.get("logo_path")):
             self.report_meta = dict(self.report_meta, logo_path=new(self.report_meta["logo_path"]))
-            QSettings("VolCalc", "VolCalc").setValue("report_logo", self.report_meta["logo_path"])
+            _prefs().setValue("report_logo", self.report_meta["logo_path"])
         if self.accuracy_dialog is not None and self.accuracy_dialog.isVisible():
             self.accuracy_dialog.reload()
         self._show_surface_info()
@@ -2343,7 +2768,7 @@ class MainWindow(QMainWindow):
             # the reference is kept even if the file is missing
             sites.append(Site(name=st.name, surface_path=st.ref_path, surface_kwargs=st.surface_kwargs, crs_wkt=crs,
                               volumes=vols, view=dict(st.view), notes=st.notes, cache_key=st.cache_key,
-                              accuracy=st.accuracy, exclusions=list(st.exclusions)))
+                              accuracy=st.accuracy, exclusions=list(st.exclusions), sections=list(st.sections)))
         proj = Project(sites=sites, view=self._collect_view(), active_site=self.active)
         old_path = self.project_path
         try:
@@ -2423,7 +2848,8 @@ class MainWindow(QMainWindow):
         for s_ in proj.sites:
             st = SiteState(s_.name, cache_key=s_.cache_key, surface_path=s_.surface_path,
                            surface_kwargs=dict(s_.surface_kwargs), crs_wkt=s_.crs_wkt, view=dict(s_.view),
-                           notes=s_.notes, accuracy=dict(s_.accuracy), exclusions=list(s_.exclusions))
+                           notes=s_.notes, accuracy=dict(s_.accuracy), exclusions=list(s_.exclusions),
+                           sections=list(s_.sections))
             st.unresolved = s_.surface_stored_path if s_.surface_path is None else None
             st.items = [VolumeItem(v.name, v.polygon, v.settings, display_from_dict(v.display), None, v.visible,
                                    v.last_result) for v in s_.volumes]
@@ -2445,14 +2871,14 @@ class MainWindow(QMainWindow):
         self._activate(proj.active_site if 0 <= proj.active_site < len(self.sites) else 0, stash=False)
 
     def _recent(self) -> list:
-        val = QSettings("VolCalc", "VolCalc").value("recent_projects", [])
+        val = _prefs().value("recent_projects", [])
         if isinstance(val, str):
             val = [val]
         return [p for p in (val or []) if isinstance(p, str)]
 
     def _add_recent(self, path: str):
         rec = [p for p in self._recent() if os.path.normcase(p) != os.path.normcase(path)]
-        QSettings("VolCalc", "VolCalc").setValue("recent_projects", [path] + rec[:MAX_RECENT - 1])
+        _prefs().setValue("recent_projects", [path] + rec[:MAX_RECENT - 1])
         if hasattr(self, "home"):
             self.home.refresh()
 
@@ -2469,7 +2895,7 @@ class MainWindow(QMainWindow):
             a.setEnabled(os.path.exists(p))
         self.recent_menu.addSeparator()
         self.recent_menu.addAction("Clear list",
-                                   lambda: QSettings("VolCalc", "VolCalc").setValue("recent_projects", []))
+                                   lambda: _prefs().setValue("recent_projects", []))
 
     # ------------------------------------------------------------------ export
     def _export_items(self, scope: str):
@@ -2534,9 +2960,12 @@ class MainWindow(QMainWindow):
                 if (todo or need_surface) and st.surface is None and not self._load_surface_sync(st):
                     missing_sites.append(st.name)
                     continue
+                sig = site_sigma_z(st.surface, st.accuracy) if todo else None
                 for it in todo:
                     try:
-                        it.result = compute_volume(st.surface, it.polygon, it.settings, name=it.name)
+                        it.result = compute_volume(st.surface, it.polygon, it.settings, name=it.name,
+                                                   site_sigma_z=sig[0] if sig else None,
+                                                   sigma_source=self._sigma_source(sig))
                     except Exception as e:  # noqa: BLE001
                         self.statusBar().showMessage(f"{st.name} / {it.name}: {e}", 8000)
                 done = [it for it in st.items if it.result is not None]
@@ -2587,7 +3016,7 @@ class MainWindow(QMainWindow):
         if not any(it.result is not None for it in self.items) and not (multi and self._n_all_sites()) and not n_cp:
             QMessageBox.information(self, "Nothing to report", "Compute at least one volume first.")
             return
-        qs = QSettings("VolCalc", "VolCalc")
+        qs = _prefs()
         meta = ReportMeta.from_dict(self.report_meta)
         # who prepared it and the logo carry over between projects
         meta.prepared_by = meta.prepared_by or qs.value("report_prepared_by", "") or ""
@@ -2597,11 +3026,13 @@ class MainWindow(QMainWindow):
                            n_sites=len(self.sites), n_checkpoints=n_cp if multi else
                            len(self.accuracy_data().get("points", [])),
                            contour_settings=self.contour_settings.to_dict(),
+                           n_sections=sum(len(x.sections) for x in self.sites) if multi else len(self.section_list()),
                            contour_text=(f"every {self.contour_settings.interval:g} {getattr(getattr(self, 'units', None), 'z_name', '')}"
                                          if self.contour_settings.interval else "automatic interval"), parent=self)
         if dlg.exec() != ReportDialog.Accepted:
             return
         meta, scope = dlg.values()
+        meta.mass_unit = self.mass_unit
         qs.setValue("report_prepared_by", meta.prepared_by)
         qs.setValue("report_organization", meta.organization)
         qs.setValue("report_logo", meta.logo_path)
@@ -2631,6 +3062,14 @@ class MainWindow(QMainWindow):
                 accuracy.append({"site": st.name if multi else "", "surface": st.surface,
                                  "points": [CheckPoint.from_dict(p) for p in pts],
                                  "settings": AccuracySettings.from_dict(st.accuracy.get("settings"))})
+        sections = []
+        if meta.include_sections:
+            for st in (self.sites if scope == "all_sites" else [self.sites[self.active]]):
+                if not st.sections:
+                    continue
+                surf = self.surface if st is self.sites[self.active] else st.surface
+                if surf is not None:
+                    sections.append({"site": st.name if multi else "", "surface": surf, "sections": list(st.sections)})
         if not chosen and not accuracy:
             QMessageBox.information(self, "Nothing to report", "No computed volumes match that choice.")
             return
@@ -2652,7 +3091,7 @@ class MainWindow(QMainWindow):
             if not chosen and meta.title == ReportMeta().title:
                 meta.title = "Positional Accuracy Report"
             info = build_report(path, self.surface, chosen, meta, units=self.volume_units, progress=prog,
-                                accuracy=accuracy)
+                                accuracy=accuracy, sections=sections)
             if scope == "all_sites":
                 self._evict_surfaces()
         except Exception as e:  # noqa: BLE001
@@ -2680,7 +3119,7 @@ class MainWindow(QMainWindow):
         if not done:
             QMessageBox.information(self, "Nothing to export", "Compute at least one volume first.")
             return
-        qs = QSettings("VolCalc", "VolCalc")
+        qs = _prefs()
         z_unit = done[0].result.units["z"]
         dlg = ExportDialog(nice_interval([it.result for it in done]), z_unit,
                            fmt=qs.value("export_format", "dxf"),

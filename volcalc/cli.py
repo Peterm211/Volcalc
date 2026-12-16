@@ -11,6 +11,8 @@ import json
 import os
 import sys
 
+import numpy as np
+
 from .base import BaseMethod
 from .exclusions import apply_exclusions, read_areas
 from .io_vector import read_polygons, write_results_csv, write_results_geojson
@@ -122,6 +124,20 @@ def build_parser():
     pk.add_argument("--include-classes")
     ct.add_argument("-q", "--quiet", action="store_true")
 
+    pf = sub.add_parser("profile", help="Cross-section profile of a surface along a line (CSV and/or PNG)")
+    pf.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
+    pf.add_argument("--line", required=True, help="Section line vertices \"x1,y1 x2,y2 ...\" in the surface's CRS")
+    pf.add_argument("--name", default="A–A′", help="Section name (default A–A′)")
+    pf.add_argument("--polygons", help="Volume perimeters: their base surfaces are added where the line crosses them")
+    pf.add_argument("--base", default="triangulated", choices=[m.value for m in BaseMethod])
+    pf.add_argument("--out-csv", help="Chainage, x, y, surface and base elevations")
+    pf.add_argument("--out-png", help="Profile chart")
+    pf.add_argument("--exaggeration", type=float, help="Vertical exaggeration for the PNG (default: fit)")
+    pf.add_argument("--res", type=float)
+    pf.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
+    pf.add_argument("--exclude-classes", default="7,18")
+    pf.add_argument("-q", "--quiet", action="store_true")
+
     c = sub.add_parser("compute", help="Compute volumes")
     c.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
     c.add_argument("--polygons", required=True, help="GeoJSON / Shapefile / GeoPackage / CSV (x,y[,z][,name])")
@@ -133,7 +149,12 @@ def build_parser():
     c.add_argument("--vertex-z", default="surface", choices=["surface", "polygon"],
                    help="Vertex elevation from the terrain or from the polygon's own Z values")
     c.add_argument("--vertex-radius", type=float, default=0.0, help="Median terrain Z within this radius")
-    c.add_argument("--sigma-z", type=float, help="Vertical accuracy (1σ) for uncertainty estimate")
+    c.add_argument("--sigma-z", type=float, help="Vertical accuracy (1σ, surface z units) for the volume uncertainty, "
+                   "e.g. the RMSEV of an accuracy assessment")
+    c.add_argument("--density", help="Bulk density for tonnage: a number in t/m³, or with a unit: 1.4ton/yd3, "
+                   "100lb/ft3, 1600kg/m3")
+    c.add_argument("--material", default="", help="Material name (for the outputs), e.g. Gravel; with no --density "
+                   "a known material's typical density is used")
     c.add_argument("--z-unit", choices=["m", "ft", "usft"], help="Override vertical unit")
     c.add_argument("--no-fill", action="store_true", help="Do not interpolate data voids inside polygons")
     c.add_argument("--exclude", metavar="FILE", help="Exclusion areas (polygons: vehicles, equipment): the surface "
@@ -169,7 +190,8 @@ def run_compute(a) -> list:
     settings = VolumeSettings(base=a.base, custom_z=a.custom_z, perimeter_sampling=a.perimeter,
                               densify_spacing=a.densify, vertex_z_source=a.vertex_z,
                               vertex_z_radius=a.vertex_radius, fill_voids=not a.no_fill,
-                              sigma_z=a.sigma_z, z_unit=a.z_unit)
+                              sigma_z=a.sigma_z, z_unit=a.z_unit, material=a.material,
+                              density=_density(a.density, a.material))
     polys = read_polygons(a.polygons, target_crs=surf.crs)
     jobs = [(name, poly, settings) for name, poly, _props in polys]
     return _compute_and_write(a, surf, a.surface, jobs)
@@ -233,19 +255,36 @@ def _safe(name: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in str(name)) or "site"
 
 
+def _density(text, material=""):
+    """'1.6' (t/m³), '1.4ton/yd3', '100lb/ft3', '1600kg/m3' -> t/m³; None if not given (a known material's
+    typical density when only the material is named)."""
+    from .materials import DENSITY_UNITS, MATERIAL_DENSITY, to_t_per_m3
+
+    if not text:
+        return MATERIAL_DENSITY.get(material) if material else None
+    t = str(text).strip().replace(" ", "")
+    for key in sorted(DENSITY_UNITS, key=len, reverse=True):
+        if t.lower().endswith(key.lower()):
+            return to_t_per_m3(float(t[:-len(key)]), key)
+    return float(t)
+
+
 def _per_site_path(path: str, site: str) -> str:
     stem, ext = os.path.splitext(path)
     return f"{stem}_{_safe(site)}{ext}"
 
 
-def _compute(a, surf, jobs) -> list:
-    """jobs: [(name, polygon, VolumeSettings)] -> [(polygon, result, settings)], printing summaries."""
+def _compute(a, surf, jobs, site_sigma=None) -> list:
+    """jobs: [(name, polygon, VolumeSettings)] -> [(polygon, result, settings)], printing summaries.
+    site_sigma: (RMSEV, n) from the site's accuracy assessment, for volumes without their own σz."""
     from .units import parse_volume_units
 
     units = parse_volume_units(getattr(a, "units", "yd3,m3"))
     out = []
     for name, poly, settings in jobs:
-        r = compute_volume(surf, poly, settings, name=name)
+        r = compute_volume(surf, poly, settings, name=name, site_sigma_z=site_sigma[0] if site_sigma else None,
+                           sigma_source=f"accuracy assessment, RMSEV of {site_sigma[1]} checkpoints" if site_sigma
+                           else "")
         out.append((poly, r, settings))
         print(r.summary(units))
     return out
@@ -381,7 +420,10 @@ def run_report(a) -> list:
             print(f"== {st.name} ==")
         surf, path = _site_surface(a, a.project, st, override=a.surface)
         surf = _with_exclusions(a, surf, st.exclusions)
-        results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes])
+        from .accuracy import site_sigma_z
+
+        results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes],
+                           site_sigma=site_sigma_z(surf, st.accuracy))
         groups.append((st, surf, path, results))
     if not groups:
         raise SystemExit("No volumes to compute.")
@@ -404,6 +446,7 @@ def _pdf(a, proj, groups):
     from .units import parse_volume_units
 
     meta = ReportMeta.from_dict((proj.view or {}).get("report"))
+    meta.mass_unit = (proj.view or {}).get("mass_unit", meta.mass_unit)
     if a.no_3d:
         meta.include_3d = False
     units = (proj.view or {}).get("volume_units") or parse_volume_units(a.units)
@@ -419,12 +462,46 @@ def _pdf(a, proj, groups):
                 accuracy.append({"site": st.name if len(groups) > 1 else "", "surface": surf,
                                  "points": [CheckPoint.from_dict(p) for p in st.accuracy["points"]],
                                  "settings": AccuracySettings.from_dict(st.accuracy.get("settings"))})
+    sections = [{"site": st.name if len(groups) > 1 else "", "surface": surf, "sections": list(st.sections)}
+                for st, surf, _path, _results in groups if getattr(st, "sections", None)]
     if not vols and meta.title == ReportMeta().title:
         meta.title = "Positional Accuracy Report"
-    info = build_report(a.out_pdf, None, vols, meta, units=units, accuracy=accuracy)
+    info = build_report(a.out_pdf, None, vols, meta, units=units, accuracy=accuracy, sections=sections)
     if not a.quiet:
         print(f"Wrote {a.out_pdf} ({info['pages']} pages, {info['sites']} site{'s' if info['sites'] != 1 else ''}, "
               f"{info['views_3d']} 3D views)", file=sys.stderr)
+
+
+def run_profile(a):
+    from .sections import Section, cut_fill_area, profile, save_profile_png, write_profile_csv
+
+    try:
+        coords = [[float(v) for v in pt.split(",")[:2]] for pt in a.line.replace(";", " ").split()]
+    except ValueError:
+        raise SystemExit("--line: give vertices as \"x1,y1 x2,y2 ...\"")
+    if len(coords) < 2:
+        raise SystemExit("--line needs at least two vertices.")
+    surf = load_surface(a.surface, resolution=a.res, statistic=a.stat, exclude_classes=_int_list(a.exclude_classes) or ())
+    vols = []
+    if a.polygons:
+        for name, poly, _p in read_polygons(a.polygons, target_crs=surf.crs):
+            vols.append((name, poly, compute_volume(surf, poly, VolumeSettings(base=a.base), name=name)))
+    sec = Section(a.name, coords)
+    pr = profile(surf, sec, vols)
+    zs = pr.z[np.isfinite(pr.z)]
+    xyu, zu = pr.units["xy"], pr.units["z"]
+    print(f"{sec.name}: {pr.length:,.2f} {xyu} long, {len(pr.s)} samples"
+          + (f", surface {zs.min():,.3f} to {zs.max():,.3f} {zu}" if len(zs) else ", no surface data"))
+    au = f"{xyu}²" if xyu == zu else f"{xyu}·{zu}"
+    for n, c_, f_ in cut_fill_area(pr):
+        print(f"  {n}: cross-sectional cut {c_:,.2f}, fill {f_:,.2f} {au}")
+    if a.out_csv:
+        write_profile_csv(a.out_csv, pr, sec.name)
+    if a.out_png:
+        save_profile_png(a.out_png, pr, sec.name, a.exaggeration)
+    if not a.quiet and (a.out_csv or a.out_png):
+        print("Wrote " + ", ".join(x for x in (a.out_csv, a.out_png) if x), file=sys.stderr)
+    return pr
 
 
 def run_selftest() -> bool:
@@ -577,6 +654,8 @@ def main(argv=None):
         run_accuracy(a)
     elif a.cmd == "report":
         run_report(a)
+    elif a.cmd == "profile":
+        run_profile(a)
     elif a.cmd == "selftest":
         sys.exit(0 if run_selftest() else 1)
     elif a.cmd == "gui" or a.cmd is None:

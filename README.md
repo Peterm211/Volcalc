@@ -25,7 +25,9 @@ You can also use the ArcGIS Pro Python environment (clone it first).
   - **Right-click** for its options: symbology, contour settings, export, rename, zoom to…
   - **+** adds contours, an exclusion area, a measurement or checkpoints.
   - **−** (or **Delete**) removes the selected contours, exclusion area or measurement.
-- **Volumes** below works as before.
+- **Volumes** below: the site, the volume list and its buttons (New Volume, Settings, Delete, Compute, Compute All).
+
+**Results panel** (right, under Layers & Volumes): the selected volume's results (or the total of several selected), any warnings, and the surface's details. Drag the divider between the two panels to give either more room.
 
 VolCalc opens on the **Home** tab. It has:
 - **New Project…**, **Open Project…** and **Open Point Cloud / DEM…**;
@@ -34,12 +36,14 @@ VolCalc opens on the **Home** tab. It has:
 
 Opening anything switches to the map. Come back with the **Home** tab or **View ▸ Home** (`Ctrl+Shift+H`). The **Help** menu also opens the user guide (`F1`) and the changelog.
 
+**The window:** the toolbar across the top has the main tools (Open, Save, New Volume, Exclusion, Measure, Cross-Section, Compute, Compute All, Accuracy, Report; hover for the shortcut, **View ▸ Toolbar** hides it). The map and 3D view are in the middle. On the right, **Layers & Volumes** holds the layers, the site and the volume list, and **Results** under it shows the selected volume's results and the surface details. Both panels step aside on the Home tab. The map has a light frame around the surface to match the window; **View ▸ Dark Map Background** gives the dark frame (also behind cross-section profiles).
+
 1. **File ▸ Open Point Cloud / DEM…** (`Ctrl+Shift+O`; `.las`, `.laz`, `.tif`). For point clouds you choose grid cell size, cell statistic and class filter. Noise classes 7 and 18 are excluded by default.
    **Map symbology** (in the map toolbar, saved with the project): **Hillshade**, **Hillshade (colour)**, **Elevation**, **Intensity** or **RGB (true colour)**. Elevation and intensity have a palette and a legend with the value range; **Relief** shades elevation, intensity or RGB with the hillshade. Intensity and RGB need a point cloud with those values; otherwise they are greyed out. The status bar also shows the intensity or RGB under the cursor. *View ▸ Colour hillshade* switches the map to the colour hillshade.
 2. **New Volume** (`N`). Click vertices on the map. To finish, double-click, right-click or press **Enter**. **Backspace** undoes the last vertex and **Esc** cancels.
    The volume computes as soon as the polygon closes.
 3. **Settings…** (`Ctrl+E` or double-click a volume) opens the Volume Settings dialog:
-   - **Base Surface**: Triangulated (Default), Fit Plane, Align with Average / Lowest / Highest point, Custom Altitude.
+   - **Base Surface**: Triangulated (Default), Fit Plane, Align with Average / Lowest / Highest point, Custom Altitude, each with a line saying when to use it.
    - **Display**: vertex/line colour and size, base and terrain colour and shader. Terrain above the base shows in the terrain colour (red), and the base, where it sits above the terrain, shows in the base colour (green).
    - **Advanced**: densified-perimeter base, vertex-Z search radius, polygon-Z vertices, void filling, σz uncertainty, vertical-unit override.
 4. **Edit a perimeter** (selected volume, 2D map):
@@ -65,12 +69,12 @@ Opening anything switches to the map. Come back with the **Home** tab or **View 
    - a short method statement
 
    The report details are saved with the project, and "prepared by", organization and logo carry over to new projects.
-8. **File ▸ Export Perimeters & Contours** (`Ctrl+Shift+E`):
+8. **File ▸ Export ▸ Perimeters & Contours** (`Ctrl+Shift+E`):
    - **DXF** for CAD: 3D perimeters draped on the terrain, labels with volumes, and contours at their elevation (index contours on their own layer)
    - **KML** for Google Earth, with volumes in each balloon
    - **Shapefile**, **GeoPackage** or **GeoJSON**: polygons with volume attributes and, optionally, contours at the interval you choose
 
-   **File ▸ Export** also writes CSV, GeoJSON with settings (re-importable), a JSON report and a cut/fill GeoTIFF.
+   The other items in **File ▸ Export** write the results CSV, GeoJSON with settings (re-importable), a JSON report, a cut/fill GeoTIFF and contours only.
 9. **Rename** a volume by pressing `F2`, clicking the name of the selected volume, using the right-click menu, or editing the **Name** field in Settings. Names are kept unique automatically. The right-click menu also has Settings, Compute, Zoom to, Duplicate (`Ctrl+D`) and Delete.
 10. **Select several volumes** with `Ctrl`+click, `Shift`+click or `Ctrl+A`. The results panel then shows their combined net volume, and Delete, Compute and Zoom act on all of them (one undo step for a multiple delete). Right-click ▸ **Export selected**, or **Volume ▸ Export Selected Volumes**, writes a PDF report, CSV, GeoJSON, JSON or DXF/KML/SHP/GPKG for just those volumes.
 
@@ -90,17 +94,31 @@ Opening anything switches to the map. Come back with the **Home** tab or **View 
   - **Interval:** automatic (a round value giving about 25 contours) or your own.
   - **Index contours:** every Nth line (default 5) is drawn thicker and labelled, with labels re-placed as you zoom.
   - **Base elevation** and **Smoothing** (none, light, medium, strong): smoothing removes LiDAR noise from the lines but doesn't change volumes.
-  - **Export…** (or **Tools ▸ Export Contours…**) writes DXF, GeoPackage, Shapefile or GeoJSON. The DXF has polylines at their elevations on layers `C-TOPO-MINR` and `C-TOPO-MAJR`, plus labels on `C-TOPO-TEXT`. GIS files get `elev` and `type` fields.
+  - **Export…** (or **File ▸ Export ▸ Contours Only…**) writes DXF, GeoPackage, Shapefile or GeoJSON. The DXF has polylines at their elevations on layers `C-TOPO-MINR` and `C-TOPO-MAJR`, plus labels on `C-TOPO-TEXT`. GIS files get `elev` and `type` fields.
   - The PDF report can draw the contours on its maps (**Contours on the maps** in the report dialog). The settings are saved with the project.
   - **In the Layers list:** contours appear as their own layer. Untick to hide them, double-click for the settings, or **−** / right-click ▸ **Remove contours** to take them off the map and the list.
   - **Drawing speed:** on the map, only the contours in view are drawn, simplified to the screen's resolution. Zoomed out, the smallest loops are left out (index contours first) until you zoom in, so rough surfaces with tens of thousands of contour loops still pan and zoom smoothly. Exports always contain every line at full detail.
 - **Exclusion areas** (**Tools ▸ Exclusion Areas**) remove things that aren't ground (a loader on a pile, a truck, a conveyor or people) from the surface.
   - **Drawing one:** **Draw Exclusion Area** (`X`): click around the object, a little outside it, then double-click to finish.
   - **What it does:** inside the area, the surface is removed and interpolated linearly from the ground around it, the same way data gaps are filled. Volumes that touch it are recomputed. 3D points inside it are hidden, and contours and measurements follow the corrected surface.
-  - **On the map:** areas are hatched in purple. Right-click one to turn it off (its outline stays), rename it or delete it. The menu also lists them with on/off ticks, imports polygons (GeoJSON, SHP, GPKG, CSV) and removes them all. **Ctrl+Z** undoes any change.
+  - **Editing the outline:** double-click inside an area (or right-click it ▸ **Edit outline**, also in the Layers panel). Purple handles appear: drag a vertex to move it, drag a hollow handle (or double-click an edge) to add one, right-click or Ctrl+click a vertex to delete it. Press Esc or Enter, or click outside the area, when done. Each change recomputes the volumes it touches and is one undo step.
+  - **On the map:** areas are hatched in purple. Right-click one to turn it off (its outline stays), edit its outline, rename it or delete it. The menu also lists them with on/off ticks, imports polygons (GeoJSON, SHP, GPKG, CSV) and removes them all. **Ctrl+Z** undoes any change.
   - **In results:** each volume shows how much of its area was excluded (**Excluded areas**: results, report, CSV and JSON), with a warning above 25%.
   - **Saving:** areas belong to the site and are saved with the project. The processed-surface cache keeps the surface as loaded, so areas can be changed at any time.
   - **Command line:** `volcalc compute … --exclude areas.geojson`. `volcalc report` applies each site's saved areas.
+
+### Tonnage, uncertainty and cross-sections
+
+- **Tonnage** (**Volume ▸ Material & Density…**, `Ctrl+M`, or right-click the volume list; also the **Material** tab of Volume Settings): pick a material preset (sand, gravel, crushed stone, topsoil, road salt, asphalt millings, coal, compost, mulch, wood chips…) or type one, and enter the bulk density in t/m³, US ton/yd³, lb/ft³ or kg/m³. Tonnage = net volume × density, shown in tonnes or US tons (**View ▸ Mass Unit**) in the results, the selection total, the report and the exports. Presets are typical loose densities; a measured density is better.
+- **Volume uncertainty:** every volume gets a ± (1σ and 95 %) from the site's vertical accuracy, the RMSEV of the open-terrain checkpoints in the **Accuracy Assessment** (or a σz set per volume in Volume Settings ▸ Advanced).
+  - **Surface term** = σz × area (the whole surface off by σz; a conservative upper bound).
+  - **Base-fit term** = perimeter misfit RMSE × area, for Triangulated and Fit Plane bases.
+  - Total = √(surface² + base²); a site total adds the surface terms (one shared σz) and combines the base terms in quadrature. It updates as checkpoints are marked.
+- **Cross-sections** (**Tools ▸ Cross-Sections**, `Ctrl+Shift+X`; draw with **Tools ▸ Draw Cross-Section**, `S`): click points along a line on the map and double-click. The panel under the map shows the profile of the surface and the base of every volume the line crosses, with cut and fill shaded, and the cross-sectional cut and fill areas.
+  - Hover over the profile to read chainage, elevation and cut/fill depth; a dot follows on the map.
+  - Vertical exaggeration: fit, or a fixed ratio. Export the profile as CSV or PNG.
+  - Sections are named A–A′, B–B′…, can be renamed or deleted (panel or Layers list), are saved per site and follow undo. The PDF report's **Cross-sections** option adds a map of the lines and every profile.
+- **Command line:** `volcalc compute … --density 1.4ton/yd3 --material Gravel --sigma-z 0.03`; `volcalc profile site.tif --line "x1,y1 x2,y2" --polygons piles.geojson --out-csv a.csv --out-png a.png`. `volcalc report` uses each site's saved densities, checkpoints and sections.
 
 ### Accuracy assessment (GCPs / checkpoints)
 
@@ -137,7 +155,7 @@ A project can hold several **sites**, for example different yards or quarries. E
 - **Memory:** only the active site's surface is loaded when you open a project. The others load when you switch to them (from their processed-surface cache when available). At most 3 surfaces stay in memory; computed results are always kept.
 - **Reports and exports for all sites:**
   - The PDF report's **Volumes to include** list has **All sites**. The report then opens with a totals-by-site table, has one summary table and overview map per site, and names the site on each volume page. If the sites use different native units, the summary uses the first chosen volume unit (e.g. yd³) so the totals add up.
-  - **Export Results CSV / JSON** ask whether to export this site or all sites; the all-sites CSV has a `site` column. GeoJSON offers all sites only when every site shares one coordinate system.
+  - **File ▸ Export ▸ Results CSV / JSON Report** ask whether to export this site or all sites; the all-sites CSV has a `site` column. GeoJSON offers all sites only when every site shares one coordinate system.
   - DXF/KML/SHP/GPKG and cut/fill GeoTIFF exports are per site.
 - Projects saved by earlier versions open as a single site named after their surface file. Once saved with several sites, a project needs VolCalc 0.4 or later.
 

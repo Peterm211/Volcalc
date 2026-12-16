@@ -19,6 +19,8 @@ from ..render3d import (IMPORT_ERROR, PALETTES, POINT_COLOURS, SURFACE_LAYERS, _
 
 LAST_ERROR = ""
 
+DRAFT_POINT_PX = 9  # size on screen of the points clicked while drawing a volume in 3D
+
 
 def make_widget(parent=None):
     """QtInteractor for embedding, or None when 3D isn't available (reason in LAST_ERROR)."""
@@ -696,7 +698,7 @@ class View3DPanel(QWidget):
         if len(arr) >= 2:
             line = pv.lines_from_points(self._drape(arr) - self.origin)
             p.add_mesh(line, color="#ffd400", line_width=3, name="draft_line", render=False, pickable=False)
-        span = max(self.surface.bounds[2] - self.surface.bounds[0], self.surface.bounds[3] - self.surface.bounds[1])
+        # the clicked points: small dots of a fixed size on screen (a world-sized sphere looked huge zoomed in)
         verts = pv.PolyData(np.array(self.draft) - self.origin)
-        p.add_mesh(verts.glyph(geom=pv.Sphere(radius=span * 0.006), scale=False, orient=False),
-                   color="#ffd400", name="draft_pts", render=False, pickable=False)
+        p.add_mesh(verts, color="#ffd400", point_size=DRAFT_POINT_PX, render_points_as_spheres=True, ambient=0.5,
+                   name="draft_pts", render=False, pickable=False)

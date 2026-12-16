@@ -13,7 +13,8 @@ SCOPES = (("all", "All computed volumes"), ("visible", "Visible volumes only"), 
 
 class ReportDialog(QDialog):
     def __init__(self, meta: ReportMeta, scope: str = "all", n_selected: int = 0, n_sites: int = 1,
-                 n_checkpoints: int = 0, contour_settings=None, contour_text: str = "", parent=None):
+                 n_checkpoints: int = 0, contour_settings=None, contour_text: str = "", n_sections: int = 0,
+                 parent=None):
         super().__init__(parent)
         self.setWindowTitle("Create PDF Report")
         self.setMinimumWidth(520)
@@ -65,6 +66,13 @@ class ReportDialog(QDialog):
         form.addRow(self.pages)
         form.addRow(self.view3d)
         form.addRow(self.accuracy)
+        self.sections = QCheckBox(f"Cross-sections ({n_sections})" if n_sections else
+                                  "Cross-sections (none drawn — Tools ▸ Cross-Sections)")
+        self.sections.setToolTip("A map of the section lines and a profile of each, with the volumes' bases")
+        self.sections.setChecked(meta.include_sections and n_sections > 0)
+        self.sections.setEnabled(n_sections > 0)
+        self._include_sections = meta.include_sections
+        form.addRow(self.sections)
         form.addRow(self.contours)
         lay.addLayout(form)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -84,6 +92,8 @@ class ReportDialog(QDialog):
                           prepared_by=self.by.text().strip(), organization=self.org.text().strip(),
                           notes=self.notes.toPlainText(), logo_path=self.logo.text().strip(),
                           include_volume_pages=self.pages.isChecked(), include_3d=self.view3d.isChecked(),
+                          include_sections=self.sections.isChecked() if self.sections.isEnabled()
+                          else self._include_sections,
                           include_accuracy=self.accuracy.isChecked() if self.accuracy.isEnabled()
                           else self._include_accuracy,
                           contours=self._contour_settings if self.contours.isChecked() else None)

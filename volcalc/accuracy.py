@@ -721,3 +721,20 @@ def summary_lines(stats: dict, unit: str = "", to_cm: Optional[float] = None) ->
     for b in stats.get("blunders", []):
         lines.append(f"Possible blunder — {b}")
     return lines
+
+
+def site_sigma_z(surface, data: Optional[dict]) -> Optional[tuple]:
+    """(RMSEV, n) of a site's open-terrain (NVA) checkpoints from its saved accuracy data — the vertical
+    accuracy used for volume uncertainty — or None without checkpoints. RMSEV includes the checkpoint survey
+    accuracy when one is set."""
+    if surface is None or not data or not data.get("points"):
+        return None
+    pts = [CheckPoint.from_dict(p) for p in data["points"]]
+    try:
+        st = statistics(pts, residuals(surface, pts), AccuracySettings.from_dict(data.get("settings")))
+    except Exception:  # noqa: BLE001
+        return None
+    nva = (st.get("vertical") or {}).get("nva")
+    if not nva or not nva.get("n"):
+        return None
+    return float(nva["rmse_v"]), int(nva["n"])

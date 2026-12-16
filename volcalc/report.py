@@ -20,6 +20,7 @@ from . import __version__
 from .display import DisplaySettings
 from .labels import Label, artist_box, place_labels
 from .units import VOLUME_UNITS
+from .volume import combined_uncertainty
 
 ProgressFn = Optional[Callable[[str, float], None]]
 
@@ -37,7 +38,9 @@ class ReportMeta:
     include_volume_pages: bool = True
     include_3d: bool = True
     include_accuracy: bool = True  # accuracy assessment section, when the site has surveyed checkpoints
+    include_sections: bool = True  # cross-section profiles, when the site has section lines
     contours: Optional[dict] = None  # ContourSettings (as a dict) to draw contours on the maps; None = no contours
+    mass_unit: str = "t"  # tonnage in tonnes ("t") or US tons ("ton")
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -128,7 +131,7 @@ def _draw_contours(ax, lines, interval, labels=True, zorder=4, light_bg=True, la
 
 
 def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str] = ("yd3",),
-               size=(7.0, 4.4), dpi=200, contours=None):
+               size=(7.0, 4.4), dpi=200, contours=None, sections=None):
     """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar.
     contours: optional (lines, interval) drawn under the volumes; exclusion areas of the surface are hatched."""
     units = list(units)
@@ -184,6 +187,15 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
                    else f"{r.net:,.0f} {r.units['volume_label']}")
             labels.append(Label(c.x, c.y, f"{v.name}\n{net}", mode="center", color="white",
                                 box=dict(boxstyle="round,pad=0.25", fc="#000000b0", ec="none")))
+    for sec in sections or []:  # cross-section lines with their end letters
+        xy = sec.xy
+        ax.plot(xy[:, 0], xy[:, 1], "-", color="#111111", lw=3.0, zorder=12, solid_capstyle="round")
+        ax.plot(xy[:, 0], xy[:, 1], "-", color="#ff9f43", lw=1.8, zorder=13, solid_capstyle="round")
+        for lab, (x, y), (dx, dy) in zip(sec.end_labels(), (xy[0], xy[-1]), (xy[0] - xy[1], xy[-1] - xy[-2])):
+            n = math.hypot(dx, dy) or 1.0
+            ax.annotate(lab, (x, y), xytext=(9 * dx / n, 9 * dy / n), textcoords="offset points", ha="center",
+                        va="center", fontsize=8, fontweight="bold", color="white", zorder=14,
+                        bbox=dict(boxstyle="round,pad=0.2", fc="#a65a14", ec="none"))
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
     ax.set_aspect("equal", adjustable="box")
@@ -370,11 +382,12 @@ def render_accuracy_map(path: str, surface, points, res, size=(7.0, 4.6), dpi=20
 
 def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                  units: Iterable[str] = ("yd3", "m3"), progress: ProgressFn = None,
-                 accuracy: Optional[list] = None) -> dict:
+                 accuracy: Optional[list] = None, sections: Optional[list] = None) -> dict:
     """volumes: objects with .name, .polygon, .settings, .result (computed) and .display (DisplaySettings or
     dict). For a multi-site report, each volume also has .site (site name) and .surface (that site's surface);
     `surface` may then be None. accuracy: optional list of {'site', 'surface', 'points', 'settings'} for an
-    accuracy-assessment section per site (volumes may then be empty).
+    accuracy-assessment section per site (volumes may then be empty). sections: optional list of
+    {'site', 'surface', 'sections': [Section]} for cross-section profiles (bases from that site's volumes).
     Returns {'pages': n, 'volumes': n, 'views_3d': n, 'sites': n}."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import letter
@@ -487,6 +500,15 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
 
     vl = vols[0].result.units["volume_label"] if (common is None and vols) else VOLUME_UNITS[common or "m3"][0]
 
+    def qv(r, native):  # any native volume (e.g. an uncertainty) in the summary unit
+        return native if common is None else r.to_m3(native) / VOLUME_UNITS[common][2]
+
+    from .materials import MASS_UNITS, mass
+    mu = meta.mass_unit if meta.mass_unit in MASS_UNITS else "t"
+    ml = MASS_UNITS[mu][0]
+    has_unc = any(v.result.uncertainty for v in vols)
+    has_t = any(v.result.tonnage is not None for v in vols)
+
     # ---------------- page 1: title, project info, summary, overview map
     head = [Paragraph(_esc(meta.title or "Volume Report"), h1)]
     if meta.site:
@@ -533,26 +555,41 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
             def area_txt(r):
                 return f"{r.polygon_area:,.1f}" if gal else f"{r.polygon_area:,.1f} {r.units['area_label']}"
 
-            hdr = [first_col, "Base surface", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"] \
-                + [f"Net ({u})" for u in ucols] + ([f"Area ({gal})"] if gal else ["Area"])
+            nums = [f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"] + ([f"± 1σ ({vl})"] if has_unc else []) \
+                + [f"Net ({u})" for u in ucols] + ([f"Tonnage ({ml})"] if has_t else []) \
+                + ([f"Area ({gal})"] if gal else ["Area"])
+            with_base = len(nums) <= 6  # wide tables leave the base out (it is on each volume's page)
+            hdr = [first_col] + (["Base surface"] if with_base else []) + nums
             rows = [hdr]
-            tot = {"cut": 0.0, "fill": 0.0, "net": 0.0, "area": 0.0, **{k: 0.0 for k in ukeys}}
+            tot = {"cut": 0.0, "fill": 0.0, "net": 0.0, "area": 0.0, "t": 0.0, **{k: 0.0 for k in ukeys}}
             for v in group_vols:
                 r = v.result
-                rows.append([v.name, r.base_label.replace(" (Default)", ""), f"{q(r, 'cut'):,.1f}",
-                             f"{q(r, 'fill'):,.1f}", f"{q(r, 'net'):,.1f}"] + [f"{r.net_conv[k]:,.1f}" for k in ukeys]
+                un = r.uncertainty
+                rows.append([v.name] + ([r.base_label.replace(" (Default)", "")] if with_base else []) + [f"{q(r, 'cut'):,.1f}",
+                             f"{q(r, 'fill'):,.1f}", f"{q(r, 'net'):,.1f}"]
+                            + ([f"±{qv(r, un['total']):,.1f}" if un else "—"] if has_unc else [])
+                            + [f"{r.net_conv[k]:,.1f}" for k in ukeys]
+                            + ([f"{mass(r.tonnage, mu):,.1f}" if r.tonnage is not None else "—"] if has_t else [])
                             + [area_txt(r)])
                 for key in ("cut", "fill", "net"):
                     tot[key] += q(r, key)
                 tot["area"] += r.polygon_area
+                tot["t"] += r.tonnage or 0.0
                 for k in ukeys:
                     tot[k] += r.net_conv[k]
+            cu = combined_uncertainty([v.result for v in group_vols]) if has_unc else None
+            tot["unc"] = qv(group_vols[0].result, cu["total"]) if cu else None
             if len(group_vols) > 1:
-                rows.append(["Total", "", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}", f"{tot['net']:,.1f}"]
-                            + [f"{tot[k]:,.1f}" for k in ukeys] + [f"{tot['area']:,.1f}" if gal else ""])
-            n_num = len(hdr) - 2
-            num_w = (W - 1.45 * inch - 1.35 * inch) / n_num
-            return tbl(rows, [1.45 * inch, 1.35 * inch] + [num_w] * n_num, right_from=2,
+                rows.append(["Total"] + ([""] if with_base else []) + [f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}",
+                                                                       f"{tot['net']:,.1f}"]
+                            + ([f"±{tot['unc']:,.1f}" if cu else "—"] if has_unc else [])
+                            + [f"{tot[k]:,.1f}" for k in ukeys]
+                            + ([f"{mass(tot['t'], mu):,.1f}"] if has_t else [])
+                            + [f"{tot['area']:,.1f}" if gal else ""])
+            n_num = len(nums)
+            fixed = [1.45 * inch] + ([1.35 * inch] if with_base else [])
+            num_w = (W - sum(fixed)) / n_num
+            return tbl(rows, fixed + [num_w] * n_num, right_from=len(fixed),
                        bold_last=len(group_vols) > 1), tot
 
         if not multi:
@@ -562,18 +599,30 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
             # totals by site, then one table per site
             story.append(Paragraph("Totals by site", h2))
             site_rows = [["Site", "Volumes", f"Cut ({vl})", f"Fill ({vl})", f"Net ({vl})"]
-                         + [f"Net ({u})" for u in ucols]]
-            grand = {"cut": 0.0, "fill": 0.0, "net": 0.0, **{k: 0.0 for k in ukeys}}
+                         + ([f"± 1σ ({vl})"] if has_unc else []) + [f"Net ({u})" for u in ucols]
+                         + ([f"Tonnage ({ml})"] if has_t else [])]
+            grand = {"cut": 0.0, "fill": 0.0, "net": 0.0, "t": 0.0, **{k: 0.0 for k in ukeys}}
+            unc2, unc_ok = 0.0, True  # sites are surveyed separately: their uncertainties add in quadrature
             per_site = []
             for name, _surf, gv in groups:
                 t, tot = summary_table(gv, "Volume")
                 per_site.append((name, t))
+                if tot.get("unc") is None:
+                    unc_ok = False
+                else:
+                    unc2 += tot["unc"] ** 2
                 site_rows.append([name or "(unnamed)", f"{len(gv)}", f"{tot['cut']:,.1f}", f"{tot['fill']:,.1f}",
-                                  f"{tot['net']:,.1f}"] + [f"{tot[k]:,.1f}" for k in ukeys])
+                                  f"{tot['net']:,.1f}"]
+                                 + ([f"±{tot['unc']:,.1f}" if tot.get("unc") is not None else "—"] if has_unc else [])
+                                 + [f"{tot[k]:,.1f}" for k in ukeys]
+                                 + ([f"{mass(tot['t'], mu):,.1f}"] if has_t else []))
                 for key in grand:
                     grand[key] += tot[key]
             site_rows.append(["All sites", f"{len(vols)}", f"{grand['cut']:,.1f}", f"{grand['fill']:,.1f}",
-                              f"{grand['net']:,.1f}"] + [f"{grand[k]:,.1f}" for k in ukeys])
+                              f"{grand['net']:,.1f}"]
+                             + ([f"±{math.sqrt(unc2):,.1f}" if unc_ok else "—"] if has_unc else [])
+                             + [f"{grand[k]:,.1f}" for k in ukeys]
+                             + ([f"{mass(grand['t'], mu):,.1f}"] if has_t else []))
             n_num = len(site_rows[0]) - 2
             num_w = (W - 1.8 * inch - 0.7 * inch) / n_num
             story.append(tbl(site_rows, [1.8 * inch, 0.7 * inch] + [num_w] * n_num, right_from=1, bold_last=True))
@@ -584,7 +633,12 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                 story.append(CondPageBreak(1.4 * inch))
                 story.append(Paragraph(f"Volume summary — {_esc(name or '(unnamed)')}", h2))
                 story.append(t)
-        story.append(Paragraph("Cut = material above the base surface; fill = space below it; net = cut − fill.", small))
+        story.append(Paragraph("Cut = material above the base surface; fill = space below it; net = cut − fill."
+                               + (" ± 1σ = volume uncertainty from the vertical accuracy (see each volume's page); "
+                                  "the total's uncertainty adds the shared surface term and combines the base terms."
+                                  if has_unc else "")
+                               + (f" Tonnage = net volume × bulk density, in {'metric tonnes' if mu == 't' else 'US short tons'}."
+                                  if has_t else ""), small))
 
         for gi, (name, gsurf, gv) in enumerate(groups):
             prog("Drawing overview map" + (f" — {name}" if multi else ""), 0.05 * (gi + 1) / len(groups))
@@ -647,6 +701,11 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                 res.append(["Cut (above base)", f"{r.cut:,.2f}"] + [f"{r.cut_conv[k]:,.2f}" for k in pkeys])
                 res.append(["Fill (below base)", f"{r.fill:,.2f}"] + [f"{r.fill_conv[k]:,.2f}" for k in pkeys])
                 res.append(["Net (cut − fill)", f"{r.net:,.2f}"] + [f"{r.net_conv[k]:,.2f}" for k in pkeys])
+                un = r.uncertainty
+                if un and r.net:
+                    res.append(["Uncertainty ±1σ / ±95%", f"±{un['total']:,.1f} / ±{un['total_95']:,.1f}"]
+                               + [f"±{un['total'] * r.net_conv[k] / r.net:,.1f} / "
+                                  f"±{un['total_95'] * r.net_conv[k] / r.net:,.1f}" for k in pkeys])
                 cw = (W - 1.6 * inch) / (len(res[0]) - 1)
                 story.append(Spacer(1, 6))
                 story.append(tbl(res, [1.6 * inch] + [cw] * (len(res[0]) - 1), right_from=1))
@@ -668,9 +727,17 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                 if "plane_rmse" in bs:
                     det.append(("Fitted plane", f"RMSE {bs['plane_rmse']:.3f} {r.units['z']}, slope "
                                                 f"{bs['plane_slope_pct']:.1f}%"))
-                if r.uncertainty_systematic is not None:
-                    det.append(("Uncertainty", f"±{r.uncertainty_systematic:,.1f} {pvl} systematic, "
-                                               f"±{r.uncertainty_random:,.2f} random (σz = {s.sigma_z:g} {r.units['z']})"))
+                if un:
+                    det.append(("Uncertainty", f"±{un['total']:,.1f} {pvl} (1σ)"
+                                + (f", ±{un['pct']:.1f}% of the net volume" if un["pct"] is not None else "")
+                                + f"; σz = {un['sigma_z']:.3f} {r.units['z']} ({un['source']}). Surface term σz × area "
+                                f"±{un['surface']:,.1f} (conservative: the whole surface off by σz); base-fit term "
+                                f"±{un['base']:,.1f} (perimeter fit RMSE × area); combined in quadrature."))
+                if r.tonnage is not None:
+                    det.append(("Tonnage", f"{mass(r.tonnage, mu):,.1f} {ml}"
+                                + (f" ± {mass(un['tonnage'], mu):,.1f} (1σ)" if un and un.get("tonnage") else "")
+                                + f" — net volume × {r.density:g} t/m³ bulk density"
+                                + (f" ({_esc(r.material)})" if r.material else "")))
                 det.append(("Grid", f"{r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
                             + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
                 if getattr(r, "excluded_area", 0) > 0:
@@ -683,6 +750,48 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                     det.append(("Note", wmsg))
                 story.append(Spacer(1, 6))
                 story.append(tbl([list(x) for x in det], [1.35 * inch, W - 1.35 * inch], header=False))
+
+    # ---------------- cross-sections
+    sections = [x for x in (sections or []) if x.get("sections") and x.get("surface") is not None] \
+        if meta.include_sections else []
+    for si, xs in enumerate(sections):
+        from .sections import cut_fill_area, plot_profile, profile
+
+        site_vols = [v for v in vols if v.surface is xs["surface"]]
+        story.append(PageBreak())
+        story.append(Paragraph("Cross-sections" + (f" — {_esc(xs['site'])}" if multi and xs.get("site") else ""),
+                               h2))
+        secs = xs["sections"]
+        allxy = np.vstack([sec.xy for sec in secs] + [np.asarray(v.polygon.bounds).reshape(2, 2) for v in site_vols])
+        ob = (allxy[:, 0].min(), allxy[:, 1].min(), allxy[:, 0].max(), allxy[:, 1].max())
+        om = os.path.join(tmp, f"sections{si}.png")
+        prog("Drawing cross-sections", 0.9)
+        render_map(om, xs["surface"], site_vols, ob, units=units or ["yd3"], size=(7.0, 3.3),
+                   contours=_site_contours(xs["surface"]), sections=secs)
+        story.append(Image(om, width=W, height=W * 3.3 / 7.0))
+        story.append(Paragraph("Section lines on the surface. Each profile below shows the surface (solid) and the "
+                               "base surface of every volume it crosses (dashed), cut shaded red and fill green, "
+                               "vertically exaggerated to fit.", small))
+        for k, sec in enumerate(secs):
+            try:
+                pr = profile(xs["surface"], sec, [(v.name, v.polygon, v.result) for v in site_vols])
+            except ValueError:
+                continue
+            fig = Figure(figsize=(7.0, 2.45), dpi=200, facecolor="white")
+            FigureCanvasAgg(fig)
+            ax = fig.add_subplot(111)
+            plot_profile(ax, pr, sec.name)
+            fig.tight_layout(pad=0.4)
+            fp = os.path.join(tmp, f"section{si}_{k}.png")
+            fig.savefig(fp, dpi=200, facecolor="white")
+            xyu, zu = pr.units.get("xy", ""), pr.units.get("z", "")
+            au = f"{xyu}²" if xyu == zu else f"{xyu}·{zu}"
+            areas = cut_fill_area(pr)
+            cap = f"<b>{_esc(sec.name)}</b> — {pr.length:,.1f} {xyu} long" + (
+                "; cross-sectional area: " + "; ".join(f"{_esc(n)} cut {c:,.1f}, fill {f:,.1f} {au}"
+                                                       for n, c, f in areas) if areas else "")
+            story.append(KeepTogether([Spacer(1, 6), Paragraph(cap, small),
+                                       Image(fp, width=W, height=W * 2.45 / 7.0)]))
 
     # ---------------- accuracy assessment
     def fmt(v, to_cm, unit, signed=True):

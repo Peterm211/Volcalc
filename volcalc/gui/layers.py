@@ -14,7 +14,7 @@ class Layer:
     key: str  # "surface" | "volumes" | "contours" | "exclusions" | "checkpoints" | "measurement"
     name: str
     detail: str = ""
-    checked: bool = True
+    checked: object = True  # True / False, or None for no tick box
     tooltip: str = ""
     removable: bool = False
     children: list = field(default_factory=list)  # [Layer] (key "exclusion", one per area)
@@ -90,8 +90,9 @@ class LayersPanel(QWidget):
 
     def _item(self, ly: Layer, k: int, parent_key: str = ""):
         it = QTreeWidgetItem([ly.name, ly.detail])
-        it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
-        it.setCheckState(0, Qt.Checked if ly.checked else Qt.Unchecked)
+        if ly.checked is not None:  # None: no tick box (e.g. a cross-section: the group's tick shows them all)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(0, Qt.Checked if ly.checked else Qt.Unchecked)
         it.setData(0, Qt.UserRole, parent_key or ly.key)
         it.setData(1, Qt.UserRole, k)
         it.setData(0, Qt.UserRole + 1, ly.removable)

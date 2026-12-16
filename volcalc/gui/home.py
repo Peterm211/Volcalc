@@ -7,13 +7,14 @@ import sys
 from datetime import datetime
 from typing import Optional
 
-from PySide6.QtCore import QSettings, Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QDialog, QDialogButtonBox, QFrame, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QPushButton, QScrollArea, QTextBrowser, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from .. import __version__
+from .prefs import settings as _prefs
 
 DOC_PDF = "docs/VolCalc_Documentation.pdf"
 CHANGELOG = "CHANGELOG.md"
@@ -48,7 +49,7 @@ def latest_changes(text: str) -> tuple:
 
 
 def recent_projects() -> list:
-    val = QSettings("VolCalc", "VolCalc").value("recent_projects", [])
+    val = _prefs().value("recent_projects", [])
     if isinstance(val, str):
         val = [val] if val else []
     return [p for p in (val or []) if isinstance(p, str) and p]
@@ -247,7 +248,7 @@ class HomePage(QWidget):
 
     def _remove(self, path: str):
         rec = [p for p in recent_projects() if os.path.normcase(p) != os.path.normcase(path)]
-        QSettings("VolCalc", "VolCalc").setValue("recent_projects", rec)
+        _prefs().setValue("recent_projects", rec)
         self.refresh()
 
     def _menu(self, pos):

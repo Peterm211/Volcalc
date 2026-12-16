@@ -5,6 +5,20 @@ All notable changes to VolCalc are listed here. Dates are YYYY-MM-DD.
 ## [0.8.0] — 2026-12-15
 
 ### Changed
+- **Drawing a volume in the 3D view:** the points you click are small dots of a fixed size on screen, instead of
+  yellow balls sized to the site that looked huge when zoomed in.
+- **Toolbar.** The main tools are now one click away above the map: Open, Save, New Volume, Exclusion, Measure,
+  Cross-Section, Compute, Compute All, Accuracy and Report (tooltips give the shortcuts; **View ▸ Toolbar** hides
+  it). Tools that need a surface are greyed out until one is open, and Compute until a volume is selected.
+- **Results panel.** The results table, warnings and surface details have their own panel under **Layers &
+  Volumes**, so about ten result rows show on a 1366 × 768 screen (about six before). The volume buttons are one
+  row. The side panels run the full height of the window; the cross-section panel sits under the map only.
+- **Home tab** uses the whole window: the side panels step aside and come back, at the same size, on the map.
+- **File ▸ Export** submenu holds the exports (Results CSV, Volumes GeoJSON, JSON Report, Cut/Fill GeoTIFF,
+  Perimeters & Contours, and Contours Only, which was Tools ▸ Export Contours).
+- **Light map background.** The frame around the surface on the 2D map and the cross-section profiles are light,
+  like the rest of the window. **View ▸ Dark Map Background** brings back the dark look (remembered).
+- **Base surface choices** in Volume Settings each have a line saying what they do and when to use them.
 - **Faster 2D map.** The map is now drawn with Qt (pyqtgraph) instead of matplotlib. Panning and zooming are
   smoother, especially with contours: on a 3000 × 3000 test surface with about 70,000 contour lines, a full-extent
   frame went from about 650 ms to about 40 ms, and a zoomed-in frame from about 160 ms to about 12 ms. Everything on
@@ -16,6 +30,35 @@ All notable changes to VolCalc are listed here. Dates are YYYY-MM-DD.
 - Map axes show plain coordinates (3000150, not 3.00015e+06), with as many decimals as the tick spacing needs.
 
 ### Added
+- **Edit exclusion areas after drawing them.** Double-click inside an area (or right-click it ▸ **Edit outline**,
+  also in the Layers panel) and drag its vertices, as for a volume: drag a hollow midpoint handle or double-click an
+  edge to add a vertex, right-click or Ctrl+click one to delete it, and Esc, Enter or a click outside to finish. The
+  surface and the volumes the area touches are recomputed after each change, and each change is one undo step. An
+  outline dragged across itself is tidied into a single area.
+- **Tonnage.** Each volume can have a material and bulk density (**Volume ▸ Material & Density…**, `Ctrl+M`, for
+  all selected volumes; or the **Material** tab of Volume Settings). There are presets of typical loose densities,
+  and the density can be entered in t/m³, US ton/yd³, lb/ft³ or kg/m³. Tonnage = net volume × density, shown in
+  tonnes or US tons (**View ▸ Mass Unit**):
+  - in the results panel, the selection total and the PDF report (summary column, totals and each volume's page);
+  - in the CSV (`material`, `density_t_m3`, `tonnage_t`, `tonnage_us_tons`) and JSON exports.
+  - Changing a density needs no recompute. Command line: `--density` (number in t/m³, or with a unit, e.g.
+    `1.4ton/yd3`) and `--material`.
+- **Volume uncertainty from the accuracy assessment.** Volumes without their own σz now use the site's RMSEV
+  (open-terrain checkpoints) from the Accuracy Assessment, updating as checkpoints are marked.
+  - Each volume gets ±1σ and ±95%: a surface term (σz × area, conservative) combined with a base-fit term
+    (perimeter misfit RMSE × area for Triangulated and Fit Plane bases).
+  - It is shown in the results panel and the report (summary column, totals and an explanation on each volume's
+    page), and in the CSV (`uncertainty_1sigma`, `uncertainty_95`, `uncertainty_pct`, …) and JSON exports.
+  - Totals add the shared surface terms and combine the base terms; all-sites totals combine the sites.
+- **Cross-sections** (**Tools ▸ Cross-Sections**, `Ctrl+Shift+X`; **Draw Cross-Section**, `S`). Draw a line on
+  the map to get a profile of the surface and of the base surface of every volume it crosses, with cut and fill
+  shaded and the cross-sectional cut and fill areas.
+  - Hovering shows chainage, elevation and cut/fill depth, with a marker on the map.
+  - Vertical exaggeration can fit the panel or be a fixed ratio. Profiles export as CSV or PNG.
+  - Sections (A–A′, B–B′…) appear in the Layers list, can be renamed or deleted, are saved per site and follow
+    undo. The PDF report has a **Cross-sections** option (a map of the lines and every profile).
+  - Command line: `volcalc profile SURFACE --line "x1,y1 x2,y2" [--polygons FILE] --out-csv/--out-png`;
+    `volcalc report` includes saved sections.
 - **Vertical and horizontal coordinate systems for surveyed points (accuracy assessment).** The point import now
   sets the points' horizontal system (any EPSG code, including latitude/longitude) and their vertical datum: the
   surface's, GNSS ellipsoidal heights, NAVD88 (m / US ft / ft), NGVD29, CGVD2013, EGM2008, EGM96 or any vertical
@@ -37,6 +80,9 @@ All notable changes to VolCalc are listed here. Dates are YYYY-MM-DD.
   and says so in the status bar.
 
 ### Fixed
+- **Python 3.10:** cross-section profiles used syntax that needs Python 3.11.
+- **Tests no longer touch your own settings** (recent projects, units, window layout): they keep them in a
+  temporary folder (`VOLCALC_SETTINGS_DIR`).
 - **3D view jiggling while dragging.** With *Lock tilt* on (the default), every mouse move was drawn twice: first
   at the tilt the drag moved to, then snapped back, so the view bounced up and down. Rotation now applies the tilt
   rule before drawing, giving one steady frame per move. Mouse positions are also passed to the 3D view without
