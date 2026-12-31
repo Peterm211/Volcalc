@@ -7,13 +7,14 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QLineEdit,
                                QDoubleSpinBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QRadioButton,
-                               QSlider, QTabWidget, QVBoxLayout, QWidget)
+                               QSlider, QSpinBox, QTabWidget, QVBoxLayout, QWidget)
 
 from ..base import BASE_HELP, BASE_LABELS, BaseMethod
 from ..materials import DENSITY_UNITS, MATERIAL_DENSITY, MATERIALS, from_t_per_m3, to_t_per_m3
 from ..display import DisplaySettings  # noqa: F401 (re-exported)
 from ..volume import VolumeSettings
 from .prefs import settings as _prefs
+from .info import info_label, with_info
 
 
 SHADERS = ("Monochrome", "Height", "Cut/Fill depth")
@@ -76,7 +77,10 @@ class MaterialWidget(QWidget):
         row.addWidget(self.density, 1)
         row.addWidget(self.unit)
         f.addRow("Material", self.material)
-        f.addRow("Bulk density", row)
+        f.addRow(info_label("Bulk density", "Mass per volume of the material as it sits in the pile (loose, with "
+                            "its air gaps), used for Tonnage = net volume × bulk density.\n\nPicking a material "
+                            "fills in a typical value; a density measured on site (weigh-scale tickets for a "
+                            "known volume) is better. 'none' leaves tonnage out."), row)
         self.set_density(density)
         note = QLabel("Tonnage = net volume × bulk density. The presets are typical loose densities; a measured "
                       "density (e.g. from weigh-scale tickets) is better.")
@@ -128,7 +132,9 @@ class MaterialDialog(QDialog):
 
 class VolumeSettingsDialog(QDialog):
     def __init__(self, name: str, settings: VolumeSettings, display: DisplaySettings, z_unit_label: str, xy_unit_label: str,
-                 default_custom_z: float, cell_size: float, parent=None):
+                 default_custom_z: float, cell_size: float, parent=None, models=(), tin_ok: bool = True):
+        """models: names of the site's surface models (for the Surface Model base). tin_ok: the ★ surface is a
+        point cloud (needed for Method TIN)."""
         super().__init__(parent)
         self.setWindowTitle("Volume Settings")
         self._settings = settings
@@ -146,6 +152,28 @@ class VolumeSettingsDialog(QDialog):
         # ---- Base Surface tab
         base_tab = QWidget()
         bl = QVBoxLayout(base_tab)
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("<b>Method:</b>"))
+        self.method_group = QButtonGroup(self)
+        self.method_grid = QRadioButton(f"Grid ({cell_size:g} {xy_unit_label} cells)")
+        self.method_tin = QRadioButton("TIN of the points")
+        for b in (self.method_grid, self.method_tin):
+            self.method_group.addButton(b)
+            mrow.addWidget(b)
+        mrow.addStretch(1)
+        self.method_grid.setToolTip("Measure on the surface's grid: fast; the cut / fill map, profiles and report "
+                                    "maps use it too.")
+        self.method_tin.setToolTip("Join the point cloud's points into triangles and measure them down to the "
+                                   "base, clipped to the outline: no cell size, no gap filling. The Results panel "
+                                   "also shows the grid's volume as a cross-check.")
+        (self.method_tin if settings.method == "tin" and tin_ok else self.method_grid).setChecked(True)
+        if not tin_ok:
+            self.method_tin.setEnabled(False)
+            self.method_tin.setToolTip("Needs the ★ surface to be a point cloud (LAS / LAZ).")
+        bl.addLayout(mrow)
+        mhint = QLabel("The base below is used by both methods.")
+        mhint.setStyleSheet("color:#666; margin-bottom:6px")
+        bl.addWidget(mhint)
         self.base_group = QButtonGroup(self)
         self.base_buttons = {}
         for m in BaseMethod:
@@ -159,6 +187,20 @@ class VolumeSettingsDialog(QDialog):
                 row.addWidget(rb)
                 row.addWidget(self.custom_z)
                 bl.addLayout(row)
+            elif m == BaseMethod.SURFACE:
+                row = QHBoxLayout()
+                rb = QRadioButton(f"{BASE_LABELS[m]}:")
+                self.base_model = QComboBox()
+                for nm in models:
+                    self.base_model.addItem(nm)
+                if not models:
+                    self.base_model.addItem("(none: add one with Site ▸ Add Data)")
+                    rb.setEnabled(False)
+                elif settings.base_surface in models:
+                    self.base_model.setCurrentText(settings.base_surface)
+                row.addWidget(rb)
+                row.addWidget(self.base_model, 1)
+                bl.addLayout(row)
             else:
                 rb = QRadioButton(BASE_LABELS[m])
                 bl.addWidget(rb)
@@ -171,7 +213,11 @@ class VolumeSettingsDialog(QDialog):
             self.base_buttons[m] = rb
         self.base_buttons[settings.base].setChecked(True)
         self.base_group.buttonToggled.connect(lambda *_: self.custom_z.setEnabled(self._base() == BaseMethod.CUSTOM))
+        self.base_group.buttonToggled.connect(lambda *_: self.base_model.setEnabled(
+            self._base() == BaseMethod.SURFACE and bool(models)))
         self.custom_z.setEnabled(settings.base == BaseMethod.CUSTOM)
+        self.base_model.setEnabled(settings.base == BaseMethod.SURFACE and bool(models))
+        self._models = list(models)
         bl.addStretch(1)
         tabs.addTab(base_tab, "Base Surface")
 
@@ -242,18 +288,42 @@ class VolumeSettingsDialog(QDialog):
         self.sigma.setToolTip("Vertical accuracy (1σ) used for the volume uncertainty. Leave it at the lowest value to "
                               "use the site's RMSEV from Tools ▸ Accuracy Assessment.")
         self.sigma.setValue(settings.sigma_z or 0)
-        al.addRow("Base sampled from", self.perimeter)
-        al.addRow(f"Perimeter spacing [{xy_unit_label}]", self.spacing)
-        al.addRow(f"Vertex Z search radius [{xy_unit_label}]", self.radius)
-        al.addRow("Vertex Z source", self.zsrc)
-        al.addRow(self.fill)
-        al.addRow(f"Vertical accuracy σz [{z_unit_label}]", self.sigma)
+        self.tin_max = QSpinBox()
+        self.tin_max.setRange(10_000, 50_000_000)
+        self.tin_max.setSingleStep(500_000)
+        self.tin_max.setGroupSeparatorShown(True)
+        self.tin_max.setValue(int(settings.tin_max_points))
+        al.addRow(info_label("Base sampled from", "Where the base surface's elevations come from along the "
+                             "polygon.\n\nPolygon vertices: only at the points you clicked. Densified "
+                             "perimeter: also at regular points between them (see Perimeter spacing), so the base "
+                             "follows the toe of the pile over uneven ground."), self.perimeter)
+        al.addRow(info_label(f"Perimeter spacing [{xy_unit_label}]", "Distance between the extra base points "
+                             "along the polygon when the base is sampled from the densified perimeter. The "
+                             "default is 4 grid cells."), self.spacing)
+        al.addRow(info_label(f"Vertex Z search radius [{xy_unit_label}]", "Each base point takes the median "
+                             "elevation of the surface within this distance instead of the single cell under "
+                             "it, so one noisy cell or a rock at the toe doesn't tilt the base. 0 "
+                             "interpolates the surface at the point."), self.radius)
+        al.addRow(info_label("Vertex Z source", "Sample from terrain: base elevations are read from the surface "
+                             "(usual). Polygon Z values: use the elevations stored in an imported 3D polygon, "
+                             "e.g. a surveyed toe line."), self.zsrc)
+        al.addRow(with_info(self.fill, "Cells with no data inside the polygon (laser shadows, water) "
+                            "are filled by interpolation before the volume is computed. Off: they are left out "
+                            "of the volume, with a warning."))
+        al.addRow(info_label(f"Vertical accuracy σz [{z_unit_label}]", "Vertical accuracy (1σ) of the surface, "
+                             "used to estimate the volume's uncertainty (±).\n\nLeave it at its lowest value "
+                             "to use the site's RMSEz from Tools ▸ Accuracy Assessment."), self.sigma)
+        al.addRow(info_label("TIN: most points", "Method TIN uses every point in and around the outline up to "
+                             "this many; above it, an even sample (the Results panel says so). More points: slower "
+                             "and more memory, rarely a different answer."), self.tin_max)
         self.zunit = QComboBox()
         for label, val in (("From CRS (default)", None), ("Meters", "m"), ("International feet", "ft"),
                            ("US survey feet", "usft")):
             self.zunit.addItem(label, val)
         self.zunit.setCurrentIndex(max(0, self.zunit.findData(settings.z_unit)))
-        al.addRow("Vertical unit", self.zunit)
+        al.addRow(info_label("Vertical unit", "The unit of the surface's elevations. Normally taken from the "
+                             "coordinate system; set it when the file's vertical unit is missing or wrong (e.g. "
+                             "elevations in US survey feet with a metre horizontal system)."), self.zunit)
         note = QLabel("Densified perimeter + a small search radius gives a base that follows uneven ground "
                       "and is less sensitive to a single noisy vertex.")
         note.setWordWrap(True)
@@ -282,7 +352,10 @@ class VolumeSettingsDialog(QDialog):
                     vertex_z_radius=self.radius.value(), vertex_z_source=self.zsrc.currentData(),
                     fill_voids=self.fill.isChecked(), sigma_z=self.sigma.value() or None,
                     z_unit=self.zunit.currentData(), material=self.material.values()[0],
-                    density=self.material.values()[1])
+                    density=self.material.values()[1],
+                    base_surface=(self.base_model.currentText() if self._base() == BaseMethod.SURFACE and self._models
+                                  else self._settings.base_surface),
+                    method="tin" if self.method_tin.isChecked() else "grid", tin_max_points=self.tin_max.value())
         d = DisplaySettings(self.vertex_color.color(), self.vertex_radius.value(), self.line_color.color(),
                             self.line_width.value(), self.show_base.isChecked(), self.base_color.color(),
                             self.base_shader.currentText(), self.show_terrain.isChecked(),

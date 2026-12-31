@@ -130,6 +130,19 @@ def _draw_contours(ax, lines, interval, labels=True, zorder=4, light_bg=True, la
     return arts
 
 
+def _draw_ortho(ax, surface, bounds, size, dpi):
+    """The site's orthophoto over the hillshade (where it has image), at about the figure's resolution."""
+    from .ortho import window
+
+    w = window(surface, bounds, max_pixels=int(size[0] * size[1] * dpi * dpi * 1.5))
+    if w is None:
+        return
+    img, tr = w
+    rows, cols = img.shape[:2]
+    ax.imshow(img, extent=(tr.c, tr.c + cols * tr.a, tr.f + rows * tr.e, tr.f), origin="upper",
+              interpolation="bilinear", zorder=0.5)
+
+
 def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str] = ("yd3",),
                size=(7.0, 4.4), dpi=200, contours=None, sections=None):
     """Hillshade + cut/fill + perimeters. `focus` (a volume) adds a cut/fill depth colour bar.
@@ -154,6 +167,7 @@ def render_map(path: str, surface, vols, bounds, focus=None, units: Iterable[str
                   interpolation="bilinear", zorder=0)
     except ValueError:
         pass
+    _draw_ortho(ax, surface, (x0, y0, x1, y1), size, dpi)
     ax.set_xlim(x0, x1)
     ax.set_ylim(y0, y1)
     if contours is not None and contours[0]:
@@ -292,6 +306,11 @@ def _surface_rows(surface) -> list:
                              f"{info.get('filled_cells', 0):,} enclosed empty cells interpolated"))
     else:
         rows.append(("DEM", f"{surface.shape[1]:,} × {surface.shape[0]:,} cells of {surface.dx:g} {xy}"))
+    if info.get("cleanup"):
+        from .cleanup import summary
+
+        u = units_from_crs(surface.crs)
+        rows.append(("Cleanup", summary(info["cleanup"], u.z_name, u.area_label)))
     rows.append(("Coordinate system", surface.crs.name if surface.crs is not None else "none (native units)"))
     return rows
 
@@ -713,8 +732,10 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                 if r.base_method == "custom":
                     base_lvl = f"{r.base_surface.constant:,.3f} {r.units['z']}"
                 else:
+                    where = ("of the surface model under the polygon" if r.base_method == "surface_model" else
+                             "at the perimeter")
                     base_lvl = (f"{bs['perimeter_z_min']:,.2f} / {bs['perimeter_z_mean']:,.2f} / "
-                                f"{bs['perimeter_z_max']:,.2f} {r.units['z']} (min / mean / max at the perimeter)")
+                                f"{bs['perimeter_z_max']:,.2f} {r.units['z']} (min / mean / max {where})")
                 det = [("2D area", f"{r.polygon_area:,.1f} {pal}"),
                        ("Base surface", r.base_label.replace(" (Default)", "")
                         + (" from a densified perimeter" if s.perimeter_sampling == "densified" else
@@ -738,8 +759,17 @@ def build_report(path: str, surface, volumes, meta: Optional[ReportMeta] = None,
                                 + (f" ± {mass(un['tonnage'], mu):,.1f} (1σ)" if un and un.get("tonnage") else "")
                                 + f" — net volume × {r.density:g} t/m³ bulk density"
                                 + (f" ({_esc(r.material)})" if r.material else "")))
-                det.append(("Grid", f"{r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
-                            + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
+                if getattr(r, "method", "grid") == "tin" and r.tin:
+                    g = r.grid_check or {}
+                    gd = (f"; the grid ({r.cell_size:g} {r.units['xy']} cells) gives {g['net']:,.1f} {r.units['volume_label']}"
+                          f" ({100 * (r.net - g['net']) / abs(g['net']):+.1f}% from the TIN)" if g.get("net") else "")
+                    det.append(("Method", f"TIN of {r.tin['points_used']:,} points (mean spacing "
+                                f"{r.tin['spacing']:.2g} {r.units['xy']}"
+                                + (", an even sample" if r.tin.get("thinned") else "")
+                                + "), clipped to the outline" + gd))
+                else:
+                    det.append(("Method", f"Grid: {r.cell_size:g} {r.units['xy']} cells, {r.cells:,} cells"
+                                + (f", {r.void_pct:.1f}% of the area interpolated" if r.void_area > 0 else "")))
                 if getattr(r, "excluded_area", 0) > 0:
                     det.append(("Excluded areas", f"{r.excluded_area:,.1f} {pal} "
                                 f"({100 * r.excluded_area / r.polygon_area:.1f}% of the area; equipment or other "

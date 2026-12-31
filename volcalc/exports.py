@@ -1,7 +1,7 @@
 """Exports of perimeters (with volumes) and pile contours: DXF, KML, Shapefile, GeoPackage, GeoJSON.
 
 Each item exported is (name, polygon, VolumeResult). Polygons are in the surface CRS, except KML,
-which is always WGS84 longitude/latitude.
+which is always WGS84 longitude/latitude. `rp` (reproject.Reprojection) writes them in another coordinate system.
 """
 from __future__ import annotations
 
@@ -64,12 +64,25 @@ def contour_lines(result, interval: float) -> list[tuple[float, np.ndarray]]:
     return out
 
 
+def _contour_out(level: float, seg: np.ndarray, rp=None):
+    """A contour line in the export's system: (elevation, (N, 2) xy, (N,) z or None). With an elevation change
+    (another vertical datum) each vertex's elevation is converted; the line's elevation is their mean."""
+    if rp is None:
+        return level, seg, None
+    if rp.changes_z:
+        c = rp.coords(np.column_stack([seg, np.full(len(seg), level)]))
+        return round(float(np.mean(c[:, 2])), 6), c[:, :2], c[:, 2]
+    return level, rp.coords(seg), None
+
+
 # ---------------------------------------------------------------------- attributes
 def _attrs(name: str, r) -> dict:
     return {"name": name, "base": r.base_label, "cut": r.cut, "fill": r.fill, "net": r.net,
             "net_yd3": r.net_conv["yd3"], "net_m3": r.net_conv["m3"], "net_usft3": r.net_conv["usft3"],
             "net_ft3": r.net_conv["ft3"], "area": r.polygon_area, "vol_unit": r.units["volume_label"],
-            "area_unit": r.units["area_label"], "cell": r.cell_size, "misfit": r.perimeter_misfit_rmse}
+            "area_unit": r.units["area_label"], "cell": r.cell_size, "misfit": r.perimeter_misfit_rmse,
+            "method": getattr(r, "method", "grid"),
+            "grid_net": (r.grid_check or {}).get("net") if getattr(r, "method", "grid") == "tin" else None}
 
 
 def _label(name: str, r, units: Iterable[str]) -> str:
@@ -84,13 +97,19 @@ _DXF_UNITS = {"m": 6, "ft": 2, "US ft": 21}  # $INSUNITS codes
 
 
 def export_dxf(path: str, items, surface, contour_interval: Optional[float] = None,
-               units: Iterable[str] = ("yd3", "m3")) -> dict:
+               units: Iterable[str] = ("yd3", "m3"), rp=None) -> dict:
     """Layers: VOLCALC_PERIMETER (3D polylines draped on the terrain), VOLCALC_LABEL (name + volume),
     VOLCALC_CONTOUR (polylines at their elevation, every 5th on VOLCALC_CONTOUR_INDEX)."""
     import ezdxf
 
     doc = ezdxf.new("R2010", setup=True)
     xy_unit = items[0][2].units["xy"] if items else "m"
+    if rp is not None:
+        from .reproject import _h_unit
+        from .vdatum import horizontal_part
+
+        h = horizontal_part(rp.dst)
+        xy_unit = "" if h.is_geographic else _h_unit(h)
     doc.header["$INSUNITS"] = _DXF_UNITS.get(xy_unit, 0)
     for layer, color in (("VOLCALC_PERIMETER", 3), ("VOLCALC_LABEL", 7), ("VOLCALC_CONTOUR", 8),
                          ("VOLCALC_CONTOUR_INDEX", 1)):
@@ -100,9 +119,13 @@ def export_dxf(path: str, items, surface, contour_interval: Optional[float] = No
     for name, poly, r in items:
         ring = np.asarray(poly.exterior.coords)[:-1, :2]
         z = surface.sample(ring[:, 0], ring[:, 1]) if surface is not None else np.zeros(len(ring))
+        c = poly.representative_point()
+        if rp is not None:
+            out = rp.coords(np.column_stack([ring, np.nan_to_num(z)]))
+            ring, z = out[:, :2], out[:, 2]
+            poly, c = rp.geometry(poly), rp.geometry(c)
         msp.add_polyline3d([(float(x), float(y), float(zz)) for (x, y), zz in zip(ring, z)], close=True,
                            dxfattribs={"layer": "VOLCALC_PERIMETER"})
-        c = poly.representative_point()
         span = max(poly.bounds[2] - poly.bounds[0], poly.bounds[3] - poly.bounds[1])
         msp.add_mtext(_label(name, r, units).replace(": ", "\\P", 1).replace(" | ", "\\P"),
                       dxfattribs={"layer": "VOLCALC_LABEL", "char_height": span / 25,
@@ -111,8 +134,13 @@ def export_dxf(path: str, items, surface, contour_interval: Optional[float] = No
         if contour_interval:
             for k, (level, seg) in enumerate(contour_lines(r, contour_interval)):
                 index = abs(level / contour_interval / 5 - round(level / contour_interval / 5)) < 1e-6
-                msp.add_lwpolyline(seg.tolist(), dxfattribs={
-                    "layer": "VOLCALC_CONTOUR_INDEX" if index else "VOLCALC_CONTOUR", "elevation": level})
+                lay = "VOLCALC_CONTOUR_INDEX" if index else "VOLCALC_CONTOUR"
+                level, seg, zz = _contour_out(level, seg, rp)
+                if zz is not None:  # another vertical datum: the line's vertices aren't at one elevation
+                    msp.add_polyline3d([(float(a), float(b), float(c_)) for (a, b), c_ in zip(seg, zz)],
+                                       dxfattribs={"layer": lay})
+                else:
+                    msp.add_lwpolyline(seg.tolist(), dxfattribs={"layer": lay, "elevation": level})
                 n_contours += 1
     doc.saveas(path)
     return {"volumes": len(items), "contours": n_contours}
@@ -184,7 +212,7 @@ def _write_layer(path, layer, driver, geoms, records, crs, geometry_type):
                       append=driver == "GPKG" and os.path.exists(path) and layer != "volumes")
 
 
-def export_gis(path: str, fmt: str, items, crs, contour_interval: Optional[float] = None) -> dict:
+def export_gis(path: str, fmt: str, items, crs, contour_interval: Optional[float] = None, rp=None) -> dict:
     """Shapefile / GeoPackage / GeoJSON. Volumes are one layer (file); contours are another:
     a 'contours' layer in the GeoPackage, or <name>_contours.shp/.geojson next to the file."""
     import json
@@ -194,6 +222,9 @@ def export_gis(path: str, fmt: str, items, crs, contour_interval: Optional[float
         os.remove(path)
     recs = [_attrs(n, r) for n, _, r in items]
     polys = [Polygon(np.asarray(p.exterior.coords)[:, :2]) for _, p, _ in items]
+    if rp is not None:
+        polys = [rp.geometry(p) for p in polys]
+        crs = rp.dst
     if fmt == "geojson":  # plain writer: keeps long field names and adds the CRS member
         fc = {"type": "FeatureCollection", "features": [
             {"type": "Feature", "geometry": mapping(g), "properties": rec} for g, rec in zip(polys, recs)]}
@@ -208,6 +239,7 @@ def export_gis(path: str, fmt: str, items, crs, contour_interval: Optional[float
         lines, crecs = [], []
         for name, _p, r in items:
             for level, seg in contour_lines(r, contour_interval):
+                level, seg, _z = _contour_out(level, seg, rp)
                 lines.append(LineString(seg))
                 crecs.append({"volume": name, "elev": level})
         n = len(lines)
@@ -228,12 +260,39 @@ def export_gis(path: str, fmt: str, items, crs, contour_interval: Optional[float
 
 
 def export(path: str, fmt: str, items, surface, contour_interval: Optional[float] = None,
-           colors: Optional[list] = None, units: Iterable[str] = ("yd3", "m3")) -> dict:
+           colors: Optional[list] = None, units: Iterable[str] = ("yd3", "m3"), rp=None) -> dict:
+    """rp: reproject.Reprojection to write in another coordinate system (KML is always WGS 84)."""
     if not items:
         raise ValueError("No computed volumes to export.")
     crs = surface.crs if surface is not None else None
     if fmt == "dxf":
-        return export_dxf(path, items, surface, contour_interval, units)
+        return export_dxf(path, items, surface, contour_interval, units, rp=rp)
     if fmt == "kml":
         return export_kml(path, items, crs, colors, units)
-    return export_gis(path, fmt, items, crs, contour_interval)
+    return export_gis(path, fmt, items, crs, contour_interval, rp=rp)
+
+
+def export_polygons(path: str, fmt: str, polygons, records: list, crs=None, rp=None, layer: str = "areas") -> int:
+    """Plain polygons with attributes (e.g. exclusion areas) as GeoJSON / Shapefile / GeoPackage.
+    rp: reproject.Reprojection to write them in another coordinate system."""
+    import json
+
+    if not polygons:
+        raise ValueError("Nothing to export.")
+    geoms = list(polygons)
+    if rp is not None:
+        geoms, crs = [rp.geometry(g) for g in geoms], rp.dst
+    if fmt == "geojson":
+        fc = {"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": mapping(g), "properties": rec} for g, rec in zip(geoms, records)]}
+        if crs is not None and crs.to_epsg():
+            fc["crs"] = {"type": "name", "properties": {"name": f"urn:ogc:def:crs:EPSG::{crs.to_epsg()}"}}
+        with open(path, "w") as f:
+            json.dump(fc, f, default=float)
+        return len(geoms)
+    driver = {"shp": "ESRI Shapefile", "gpkg": "GPKG"}[fmt]
+    if os.path.exists(path) and fmt == "gpkg":
+        os.remove(path)
+    multi = any(g.geom_type == "MultiPolygon" for g in geoms)
+    _write_layer(path, layer, driver, geoms, records, crs, "MultiPolygon" if multi else "Polygon")
+    return len(geoms)

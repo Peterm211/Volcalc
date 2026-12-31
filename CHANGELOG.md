@@ -2,6 +2,197 @@
 
 All notable changes to VolCalc are listed here. Dates are YYYY-MM-DD.
 
+## [0.9.1] — 2026-12-23
+
+### Added
+- **Progress window with Cancel**: loading a surface or a dataset, reading an orthophoto, Compute All (with more
+  than a few volumes, or any TIN volume), a TIN volume, Edit Points, point cloud exports and colorizing, and the PDF
+  report show a small window with the step, a progress bar, the time taken (and roughly what's left) and **Cancel**.
+  You can keep panning, zooming and rotating the viewer while a job runs; a job that changes the project (a load, a
+  compute, an edit, a report) holds the menus, toolbar and panels until it ends, and the status bar says why.
+  - Cancelling a load leaves the site as it was (a project's site opens without its surface: **Site ▸ Reload the
+    ★ Surface** loads it later). Cancelling Compute All keeps the volumes already computed; the rest show "not
+    computed". A cancelled export removes its half-written file; an earlier file of the same name is kept.
+  - Closing VolCalc while a job runs asks first, then stops the job.
+- **Latitude / longitude data is accepted**: a DEM or point cloud in a geographic system is measured in the
+  **UTM zone at its centre** (on the same datum, keeping its vertical datum), so distances, areas and volumes are in
+  metres. VolCalc says so when the file is opened (and in the point cloud import dialog, which shows the resolution
+  and extent in metres); the Layers panel marks the surface "reprojected from lat/long". The file is never changed.
+- **Exports in another coordinate system**: every export that writes coordinates can reproject them.
+  - **Vectors**: Perimeters & Contours (DXF, SHP, GPKG, GeoJSON; the choice is in its dialog), Volumes GeoJSON,
+    Contours Only, and the new **Exclusion Areas** export (GeoJSON, SHP, GPKG).
+  - **Rasters**: the cut/fill GeoTIFF, the new **★ Surface as GeoTIFF** and **Orthophoto as GeoTIFF** (resampled
+    onto a grid in the new system).
+  - **Point clouds**: with its edits, or colorized; the new system is written in the LAS/LAZ header.
+  - **Elevations** are written unchanged unless the chosen system has another vertical datum; then they are
+    converted (e.g. NAVD88 to ellipsoidal heights, or metres to US feet). That needs the site's vertical datum (Site ▸
+    Define Coordinate System…) and, between the ellipsoid and a geoid-based datum, the geoid model grid: VolCalc
+    offers to download it rather than ignore the geoid.
+  - The last system chosen is offered again. KML is always latitude / longitude.
+- **Export… on the layers' right-click menu**: the ★ surface and the other surfaces (GeoTIFF), the orthophoto, the
+  volumes and the exclusion areas, as well as the point clouds and contours.
+- **Site ▸ Reload the ★ Surface**: reads the site's surface again (after a cancelled load, a moved file or a file
+  changed on disk).
+- Command line: `volcalc compute … --out-pdf report.pdf [--title "…"]` writes a PDF report straight from a compute
+  (before, only `volcalc report` on a project did).
+
+### Changed
+- **Outlines with holes**: the base is built from the outer outline (a hole's edge is usually on the pile, around
+  a post or a building, not on the ground); the hole is left out of the volume, and the results say so. Before, an
+  outline with a hole could fail with "Triangulation is invalid".
+- **An outline that crosses itself** (a figure-eight) is split where it crosses and **every part is measured**, with
+  a warning; before, part of it could be dropped.
+- **An outline running past the surface** gets a warning with the share of its area that isn't measured (e.g. "50%
+  of the outline … is outside the surface").
+- A surface in latitude / longitude (if one is used anyway) is warned about in the results.
+
+### Fixed
+- **Compute All is much faster with many volumes**: the 3D scene was redrawn about four times per volume while it
+  was rebuilt; it is now drawn once. 40 volumes went from about 100 s to about 6 s on a test machine.
+- Opening a file, New Site or Remove Site during a load did nothing without saying why; they now say what is
+  running.
+- Closing the window during a load left the load running in the background.
+- Messages pointing to "Site ▸ Change Site Surface…", which no longer exists, now point to **Site ▸ Reload the ★
+  Surface**.
+- A dataset in latitude / longitude added to a site in another system is placed correctly (its reprojection is
+  chained to the site's).
+
+
+### Performance
+- **Editing outlines**: moving a vertex recomputes that volume and redraws it alone, with one render (the terrain,
+  points and images stay as they are); before, the whole scene was rebuilt and drawn several times. Dragging a vertex
+  draws the mouse moves that arrive together in one frame and moves the handles in place. The same one-volume redraw
+  is used for a settings, display or material change, a rename, hiding a volume, and undo / redo of those.
+- **The viewer** keeps what didn't change when it updates: the points, the draped orthophoto and the other datasets
+  aren't sent to the graphics card again unless they changed. Elevation ranges used while hovering and picking are
+  worked out once per surface. Very large volumes (over 2 million cells) draw their cut / fill terrain from every
+  2nd (3rd…) cell; vertex handles use simpler spheres.
+- **Computing**: one volume is 2.5–3× faster (exact cell coverage along the outline only, the base evaluated per
+  cell from its triangles); 96 volumes on a 0.1 m grid took 1.2 s instead of 4.4 s. The TIN reads only the
+  dimensions it needs (LAS 1.4) and filters early, and its triangulation is faster. Contours clipped to a volume
+  are about 10× faster. Results are unchanged (within 1e-8 of a cubic metre).
+- **Loading**: a point cloud with cleanup reads the file once instead of twice when the points fit in memory, and
+  gridding, class counts and gap filling do less work; loads with cleanup take about 40 % less time and fine grids
+  use less memory. The surfaces are identical.
+- **TIN volumes** read their points with a margin, so moving a vertex outwards doesn't read the file again.
+
+## [0.9.0] — 2026-12-17
+
+### Added
+- **One viewer for 2D and 3D**: the 2D Map and 3D View tabs are now one **Viewer** with **2D / 3D** buttons at its
+  top right (**F3** switches; **View ▸ 2D View / 3D View**, `Ctrl+2` / `Ctrl+3`).
+  - **2D is the 3D scene seen from straight above** (no perspective, north up, drag to pan, wheel to zoom), so
+    switching only moves the camera: nothing is rebuilt, and a tool in use carries on.
+  - **The Layers panel lists what's in the viewer**, and its ticks act on that one scene, the same in 2D and 3D:
+    point cloud, surface (with its 2D symbology laid on the terrain), orthophoto, cleanup, surface models and
+    changes, volumes (with their labels), contours, exclusion areas, cross-sections, checkpoints, the measurement.
+  - **Everything works in both views**: drawing (New Volume, Exclusion, Measure, Cross-Section, Edit Points),
+    clicking a volume to select it, dragging, adding and deleting outline vertices, editing exclusion outlines,
+    the cross-section profile's position marker, and the X / Y / Z readout under the mouse.
+  - The display settings moved into the layers' **⚙**: **Point cloud** (size, round points, colour, palette,
+    checkpoint names) and **Surface** (a new **Surface Symbology** window: hillshade, colour hillshade,
+    elevation, intensity, RGB, orthophoto, with palette and relief). The viewer's bar keeps Full Extent, Save
+    Image, the 3D tilt and the colour ramp of the surface.
+  - **View ▸ Classic 2D Map** shows 2D with the older flat map, for computers whose graphics struggle with the 3D
+    scene; it is used by itself where the 3D engine can't start. (`VOLCALC_NO_3D=1` turns the 3D engine off.)
+- **Fixed**: an orthophoto draped in 3D (and on the PDF report's 3D views) was upside down.
+- **Edit Points** (toolbar, `P`): click the corners of a shape **anywhere on the screen**, in 2D or 3D; every
+  shown point inside it is selected through the whole depth of the view (the whole column when looking straight
+  down), in every point cloud that is shown, and turns pink. Then press **Delete**, or right-click to **keep only**
+  them, **set their class** or open the **Edit Points** window (counts by class, class and elevation limits).
+  A volume's outline can be used as the selection too.
+  - The edits are **kept with the project** (in a `<project name>_edits` folder beside it) and applied whenever the
+    point cloud is read: the file itself is never changed. **Undo** takes an edit back.
+  - **File ▸ Export ▸ Point Cloud with Its Edits…** writes a new LAS/LAZ with them.
+  - The edited cloud's **Surface** reads "(out of date)" with a **⟳** beside it until it is regenerated.
+  - Command line: `volcalc edit-points` (writes a new file).
+- **Layers panel grouped as in a point cloud editor**: **Point Clouds**, **Surfaces** (the surfaces made from the
+  clouds and the DEMs / DSMs; ★ marks the one the volumes use), **Images**, **Vectors** (volumes, exclusion areas,
+  cross-sections, contours, measurement) and **Analysis** (changes, checkpoints, cleanup). A heading's tick shows or
+  hides everything under it; its right-click adds what goes in it. One **+** adds anything, including a **New
+  Site…** (the site row's own + is gone; New Site is also in ⋯).
+- **Opening a file adds it to the open site** (File ▸ Open, Open Recent, dragging); replacing the ★ surface and
+  starting a new site are their own commands.
+- **New Project starts blank**: one empty site, nothing carried over from the open project.
+- **TIN volume method** (Volume Settings ▸ Method, `--method tin`): a volume measured on a TIN of the point
+  cloud's own points, clipped exactly to the outline, down to the same base: no cell size or gap filling. It uses the
+  grid's points (class filter, point edits, cleanup, exclusion areas), at most 2 million around an outline (an even
+  sample above that), and the Results panel shows the grid's volume and the difference as a cross-check. The
+  report, exports (method, TIN points, grid net) and the project keep the method.
+- Command line projects now apply each point cloud's saved point edits.
+- **The orthophoto colorizes the scene**: while its layer is ticked (as it is when one is added), the surfaces are
+  draped with it and every point cloud's points take its colours, on screen only (the points keep their own; the
+  points are no longer turned off). **Colorize a Point Cloud…** (Orthophoto right-click, point cloud right-click,
+  File ▸ Export) writes the colours into a new LAS/LAZ, adding RGB to the point format if needed.
+- **Datasets**: a site holds several **point clouds, DEMs and DSMs** (**Site ▸ Add Data…**, `Ctrl+Shift+D`), each
+  matched to the site's coordinate system and vertical unit and shown at its own heights; all point clouds can be
+  shown at once. The **★** dataset is the one the volumes are measured on (**★ Use for Volumes** switches, without
+  reloading). The others serve as
+  - the **volume base** (Volume Settings ▸ Base Surface ▸ Surface Model: e.g. the ground before the pile), with a
+    warning where it has no data under the polygon,
+  - a **change** between two datasets (blue gain, red loss; gain / loss / net totals with a threshold; GeoTIFF
+    export).
+  Saved with the project; command line `compute --base-surface FILE` and the new `change` command.
+- **Fixed**: a point cloud added to a site that already had a DSM didn't show its points.
+- **Layers tree**: the site at the top of the Layers panel and **Volumes ▸ each volume** in the tree (select,
+  rename, right-click and delete there). The Results panel has the right side to itself.
+- **Surface cleanup** when a surface is opened (the cleanup part of the point cloud dialog) or afterwards with
+  **Site ▸ Surface Cleanup…** (point clouds and DEMs). The surface is rebuilt with the new settings and the site's
+  volumes are recomputed; the settings are saved with the project and are part of the processed-surface cache key.
+  - **Point filters:** returns (all, last, first), an intensity range and an elevation range.
+  - **Remove isolated high and low points:** birds, dust and multipath, by how few other points lie near each point
+    in 3D. On a DEM, single-cell spikes and pits.
+  - **Remove objects on top of the piles:** loaders, trucks, people and steam (from biomass piles, for example) are
+    removed while the piles stay ground: their peaks, flat tops and faces dug into them by a loader are kept. An
+    object is a part of the surface that is steeper than the steepest pile side, narrower than the max object
+    width and drops off on nearly all sides; points floating above the result (steam, vegetation) are dropped. The
+    surface under an object is interpolated from the ground around it. On a test site with a loader on a pile and
+    a steam plume over it, the pile's volume went from 21.8% too high to 0.2% low, and a pile with a dug face
+    changed by less than 0.1%.
+  - **Removed by cleanup** map layer (orange) shows where something was removed. The Results panel's surface
+    details and the PDF report list the settings and what was removed, and a volume with more than 1% of its area
+    removed gets a warning.
+  - Command line: `--returns`, `--intensity`, `--z-range`, `--remove-noise`, `--noise-tol`, `--remove-objects`,
+    `--max-object` and `--max-slope` on `compute`, `contours`, `accuracy` and `profile`; `report` uses each site's
+    saved cleanup (DEM sites too).
+- **"i" info icons** beside the settings that need explaining (point cloud import, surface cleanup, Volume
+  Settings ▸ Material and Advanced, accuracy assessment, contours, project folder options, the 3D view's
+  surface): hovering over one, or clicking it, shows a short description straight away.
+- The **Results** panel's row names (Cut, Fill, Total volume, Uncertainty, Perimeter misfit…) describe what each
+  value is when you hover over them.
+- **Layers panel on the left**, beside the 2D map (View ▸ Layers Panel, `Ctrl+L`): an icon for each kind of
+  layer, the full height of the window, and a **⚙** button for the selected layer's settings (the surface's
+  symbology, Orthophoto Properties, cleanup, the selected volume's settings, contours, checkpoints, a section's
+  profile).
+- **Define coordinate systems** (Site ▸ Define Coordinate System…, and Define… in the point cloud import and
+  accuracy dialogs) for data whose file has none or the wrong one. Nothing is reprojected: the units of areas
+  and volumes follow the system and the surface is rebuilt with it; saved with the project, `--crs` on the
+  command line.
+  - Search the EPSG database by name, place or code; a UTM helper; EPSG code / WKT entry (`6428+6360` with a
+    vertical datum); copy the system of another file (.prj, GeoTIFF, LAS/LAZ, vector, project); favourites and
+    recently used systems.
+  - Vertical datum chosen separately (NAVD88 in metres or US feet, ellipsoidal heights, any EPSG code).
+  - A check of the data against the system's area of use, which spots feet read as metres (or the reverse)
+    and offers the same system in the right unit.
+- **Orthophoto Properties** (Site menu, or double-click the Orthophoto layer): define the image's coordinate
+  system, shift it east / north to line it up, clear the black collar around a mosaic, enhance contrast, export
+  it as a GeoTIFF as shown, with a check of how much of the surface it covers. Saved with the project.
+- **`run_volcalc.bat`** starts VolCalc on Windows from the source folder with a double-click: it creates the Python
+  environment and installs the libraries on the first run (and any a new version needs later). Drop a project,
+  point cloud or DEM onto it to open it; `console` shows error messages, `update` upgrades the libraries. It
+  picks a 64-bit Python 3.11–3.14 among those installed (32-bit, ARM64 and free-threaded Pythons can't install
+  the libraries) and installs ready-made packages only, so it never tries to compile one.
+- **Orthophoto** for each site (**Site ▸ Add Orthophoto…**; GeoTIFF, JPEG 2000, VRT or an image with a world file).
+  It is reprojected to the surface's coordinate system if needed and shown:
+  - on the 2D map, as the **Orthophoto** symbology or layer, at up to a quarter of the surface's cell size;
+  - in the 3D view, draped over the terrain (**Surface ▸ DEM, draped with the orthophoto**);
+  - under the cut/fill on the PDF report's maps (also from `volcalc report`);
+  - as the accuracy assessment's backdrop when it has no orthophoto of its own.
+
+  It is saved with the project (relative path), copied by **Gather Data Files into Project Folder**, and removed
+  with **Site ▸ Remove Orthophoto**. 16-bit and greyscale images are stretched for display; paletted images keep
+  their colours.
+
 ## [0.8.0] — 2026-12-15
 
 ### Changed

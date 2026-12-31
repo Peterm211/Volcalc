@@ -46,6 +46,8 @@ def build_parser():
     rp.add_argument("project", help="Project file saved from the app")
     rp.add_argument("--site", action="append", metavar="NAME",
                     help="Only this site (repeat for several). Default: every site in the project")
+    rp.add_argument("--method", choices=["grid", "tin"], default=None,
+                    help="Measure every volume this way (default: each volume's own method from the project)")
     rp.add_argument("--surface", help="Use this surface instead of the site's own (e.g. a new survey). "
                     "With several sites, choose the site with --site")
     rp.add_argument("--list-sites", action="store_true", help="List the project's sites and exit")
@@ -70,7 +72,7 @@ def build_parser():
     ac.add_argument("--gcps", help="Another point file whose points are all control (GCPs: listed, not counted); "
                     "same columns and coordinate systems as POINTS")
     ac.add_argument("--points-crs", help="Horizontal coordinate system of the points if not the surface's (e.g. "
-                    "EPSG:6589, or EPSG:6318 for NAD83(2011) latitude/longitude)")
+                    "EPSG:6427, or EPSG:6318 for NAD83(2011) latitude/longitude)")
     ac.add_argument("--points-vcrs", default="same",
                     help="Vertical datum of the points' elevations: 'same' (as the surface; default), 'ellipsoid' "
                     "(GNSS ellipsoidal heights) or an EPSG code, e.g. EPSG:5703 (NAVD88 m), EPSG:6360 (NAVD88 US ft)")
@@ -101,6 +103,7 @@ def build_parser():
     pa.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
     pa.add_argument("--exclude-classes", default="7,18")
     pa.add_argument("--include-classes", help="e.g. 2 to test the ground surface only")
+    _add_cleanup_args(ac)
     ac.add_argument("--out-csv", help="Residuals per point, then the summary")
     ac.add_argument("--out-json")
     ac.add_argument("--out-pdf", help="PDF accuracy report")
@@ -122,6 +125,7 @@ def build_parser():
     pk.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
     pk.add_argument("--exclude-classes", default="7,18")
     pk.add_argument("--include-classes")
+    _add_cleanup_args(ct)
     ct.add_argument("-q", "--quiet", action="store_true")
 
     pf = sub.add_parser("profile", help="Cross-section profile of a surface along a line (CSV and/or PNG)")
@@ -136,13 +140,48 @@ def build_parser():
     pf.add_argument("--res", type=float)
     pf.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
     pf.add_argument("--exclude-classes", default="7,18")
+    _add_cleanup_args(pf)
     pf.add_argument("-q", "--quiet", action="store_true")
+
+    ch = sub.add_parser("change", help="Cut / fill change between two surfaces (A minus B)")
+    ch.add_argument("a", help="Surface A (the later one): LAS/LAZ or DEM")
+    ch.add_argument("b", help="Surface B (the earlier one): LAS/LAZ or DEM; matched to A's coordinate system and units")
+    ch.add_argument("--polygons", help="Only inside these polygons (one result each)")
+    ch.add_argument("--threshold", type=float, default=0.0,
+                    help="Differences smaller than this (A's vertical unit) count as no change")
+    ch.add_argument("--res", type=float, help="Grid cell size for point clouds")
+    ch.add_argument("--out-tif", help="The difference raster A - B (GeoTIFF, on A's grid)")
+    ch.add_argument("--out-json")
+    ch.add_argument("--units", default="yd3,m3")
+    ch.add_argument("-q", "--quiet", action="store_true")
+    ch.add_argument("--crs", help="Coordinate system of A when its file has none or the wrong one")
+
+    ep = sub.add_parser("edit-points", help="Delete, keep or reclassify the points inside polygons; writes a new "
+                                           "LAS/LAZ file (the original is kept)")
+    ep.add_argument("cloud", help="LAS/LAZ point cloud")
+    ep.add_argument("--polygons", help="Select inside these polygons (GeoJSON / Shapefile / GeoPackage / CSV)")
+    ep.add_argument("--box", help="Select inside a box: xmin,ymin,xmax,ymax (the cloud's coordinates)")
+    ep.add_argument("--zmin", type=float, help="Only points at or above this elevation")
+    ep.add_argument("--zmax", type=float, help="Only points at or below this elevation")
+    ep.add_argument("--classes", help="Only points of these classes, e.g. 1,7")
+    ep.add_argument("--action", default="cut", choices=["cut", "crop", "classify"],
+                    help="cut: delete the selected points; crop: keep only them; classify: set their class")
+    ep.add_argument("--class", dest="new_class", type=int, default=7, help="The new class for --action classify")
+    ep.add_argument("--out", help="Output file (default: NAME_edit1.laz next to the input)")
+    ep.add_argument("-q", "--quiet", action="store_true")
 
     c = sub.add_parser("compute", help="Compute volumes")
     c.add_argument("surface", help="LAS/LAZ point cloud or GeoTIFF DEM")
     c.add_argument("--polygons", required=True, help="GeoJSON / Shapefile / GeoPackage / CSV (x,y[,z][,name])")
     c.add_argument("--base", default="triangulated", choices=[m.value for m in BaseMethod])
     c.add_argument("--custom-z", type=float, help="Elevation for --base custom")
+    c.add_argument("--base-surface", metavar="FILE", help="For --base surface_model: the DEM to measure down to, "
+                   "e.g. a ground survey from before the pile (reprojected / unit-converted to the surface's)")
+    c.add_argument("--method", default="grid", choices=["grid", "tin"],
+                   help="grid (default): measure on the gridded surface; tin: on a TIN of the point cloud's points, "
+                        "clipped to the outline (the grid's volume is kept as a cross-check)")
+    c.add_argument("--tin-max-points", type=int, default=2_000_000, metavar="N",
+                   help="TIN: above N points around an outline, use an even sample (default 2,000,000)")
     c.add_argument("--perimeter", default="vertices", choices=["vertices", "densified"],
                    help="Build the base from the polygon vertices only (default) or a densified perimeter")
     c.add_argument("--densify", type=float, help="Perimeter sample spacing for --perimeter densified")
@@ -164,15 +203,63 @@ def build_parser():
     pc.add_argument("--stat", default="mean", choices=GRID_STATISTICS)
     pc.add_argument("--exclude-classes", default="7,18", help="Comma list (default 7,18 = noise)")
     pc.add_argument("--include-classes", help="Comma list; only these classes are used")
+    _add_cleanup_args(c)
     c.add_argument("--out-json")
     c.add_argument("--out-csv")
     c.add_argument("--out-geojson")
     c.add_argument("--out-dz", help="Folder for cut/fill GeoTIFFs (one per polygon)")
+    c.add_argument("--out-pdf", help="PDF report of the volumes")
+    c.add_argument("--title", default="", help="Report title (--out-pdf)")
     c.add_argument("-q", "--quiet", action="store_true", help="Hide progress output")
     _add_vector_outputs(c)
     c.add_argument("--units", default="yd3,m3", help="Units printed next to the native volume: any of "
                    "yd3, m3, ft3, usft3 (US survey ft³). CSV output always has all of them.")
     return p
+
+
+def _add_cleanup_args(parser):
+    parser.add_argument("--crs", metavar="CRS",
+                        help="coordinate system of the surface's coordinates when its file has none or the wrong "
+                             "one: an EPSG code (6428, or 6428+6360 with a vertical datum), WKT or 'none'. "
+                             "Nothing is reprojected")
+    g = parser.add_argument_group("surface cleanup")
+    g.add_argument("--returns", choices=["all", "last", "first"], default="all",
+                   help="Point clouds: keep last and only returns (through vegetation), or first and only")
+    g.add_argument("--intensity", metavar="MIN,MAX", help="Point clouds: keep this intensity range (MIN, or ,MAX)")
+    g.add_argument("--z-range", metavar="MIN,MAX", help="Point clouds: keep this elevation range (data units)")
+    g.add_argument("--remove-noise", action="store_true",
+                   help="Remove isolated high and low points (birds, multipath); on a DEM, single spikes and pits")
+    g.add_argument("--noise-tol", type=float, default=1.0, help="Noise: vertical tolerance, metres (default 1)")
+    g.add_argument("--remove-objects", action="store_true",
+                   help="Remove objects on top of the surface (loaders, trucks, people, steam) while keeping piles; "
+                   "the surface is interpolated under them")
+    g.add_argument("--max-object", type=float, default=12.0, help="Widest object to remove, metres (default 12)")
+    g.add_argument("--max-slope", type=float, default=55.0, help="Steepest pile side, degrees (default 55)")
+
+
+def _pair(text, flag):
+    if not text:
+        return None, None
+    parts = text.split(",")
+    try:
+        lo = float(parts[0]) if parts[0].strip() else None
+        hi = float(parts[1]) if len(parts) > 1 and parts[1].strip() else None
+    except ValueError:
+        raise SystemExit(f"{flag}: give MIN,MAX (either may be empty)")
+    return lo, hi
+
+
+def _cleanup(a):
+    """The cleanup settings (dict) from the command line, or None."""
+    from .cleanup import CleanupSettings
+
+    imin, imax = _pair(getattr(a, "intensity", None), "--intensity")
+    zmin, zmax = _pair(getattr(a, "z_range", None), "--z-range")
+    st = CleanupSettings(returns=getattr(a, "returns", "all") or "all", intensity_min=imin, intensity_max=imax,
+                         z_min=zmin, z_max=zmax, noise=bool(getattr(a, "remove_noise", False)),
+                         noise_tol_m=getattr(a, "noise_tol", 1.0), ground=bool(getattr(a, "remove_objects", False)),
+                         max_object_m=getattr(a, "max_object", 12.0), max_slope_deg=getattr(a, "max_slope", 55.0))
+    return st.to_dict() if st.active else None
 
 
 def run_compute(a) -> list:
@@ -182,19 +269,33 @@ def run_compute(a) -> list:
 
     surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
                         exclude_classes=_int_list(a.exclude_classes) or (),
-                        include_classes=_int_list(a.include_classes), progress=prog)
+                        include_classes=_int_list(a.include_classes), progress=prog,
+                        cleanup=_cleanup(a), crs=getattr(a, "crs", None))
     if not a.quiet:
         print(file=sys.stderr)
     if getattr(a, "exclude", None):
         surf = _with_exclusions(a, surf, read_areas(a.exclude, crs=surf.crs))
+    models = {}
+    base_name = None
+    if a.base == "surface_model":
+        if not getattr(a, "base_surface", None):
+            raise SystemExit("--base surface_model needs --base-surface FILE (the DEM to measure down to).")
+        from .models import default_name, match_surface
+
+        base_name = default_name(a.base_surface)
+        models[base_name] = match_surface(load_surface(a.base_surface), surf)
     settings = VolumeSettings(base=a.base, custom_z=a.custom_z, perimeter_sampling=a.perimeter,
                               densify_spacing=a.densify, vertex_z_source=a.vertex_z,
                               vertex_z_radius=a.vertex_radius, fill_voids=not a.no_fill,
                               sigma_z=a.sigma_z, z_unit=a.z_unit, material=a.material,
-                              density=_density(a.density, a.material))
+                              density=_density(a.density, a.material), base_surface=base_name,
+                              method=getattr(a, "method", "grid") or "grid",
+                              tin_max_points=getattr(a, "tin_max_points", None) or 2_000_000)
     polys = read_polygons(a.polygons, target_crs=surf.crs)
     jobs = [(name, poly, settings) for name, poly, _props in polys]
-    return _compute_and_write(a, surf, a.surface, jobs)
+    cloud = (a.surface, dict(exclude_classes=_int_list(a.exclude_classes) or (),
+                             include_classes=_int_list(a.include_classes), cleanup=_cleanup(a)), None)
+    return _compute_and_write(a, surf, a.surface, jobs, models, cloud=cloud)
 
 
 def _with_exclusions(a, surf, areas):
@@ -232,7 +333,8 @@ def run_contours(a) -> dict:
     else:
         surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
                             exclude_classes=_int_list(a.exclude_classes) or (),
-                            include_classes=_int_list(a.include_classes), progress=prog)
+                            include_classes=_int_list(a.include_classes), progress=prog,
+                        cleanup=_cleanup(a), crs=getattr(a, "crs", None))
         if not a.quiet:
             print(file=sys.stderr)
     if a.exclude:
@@ -274,20 +376,54 @@ def _per_site_path(path: str, site: str) -> str:
     return f"{stem}_{_safe(site)}{ext}"
 
 
-def _compute(a, surf, jobs, site_sigma=None) -> list:
+def _compute(a, surf, jobs, site_sigma=None, models=None, cloud=None) -> list:
     """jobs: [(name, polygon, VolumeSettings)] -> [(polygon, result, settings)], printing summaries.
-    site_sigma: (RMSEV, n) from the site's accuracy assessment, for volumes without their own σz."""
+    site_sigma: (RMSEV, n) from the site's accuracy assessment, for volumes without their own σz.
+    models: {name: Surface} surface models (matched to surf) for Surface Model bases.
+    cloud: (point cloud path, its load options, its point edits) for Method TIN."""
     from .units import parse_volume_units
 
     units = parse_volume_units(getattr(a, "units", "yd3,m3"))
     out = []
     for name, poly, settings in jobs:
+        base_model = None
+        if settings.base.value == "surface_model":
+            base_model = (models or {}).get(settings.base_surface or "")
+            if base_model is None:
+                print(f"{name}: skipped, its base surface model '{settings.base_surface}' is not available.",
+                      file=sys.stderr)
+                continue
         r = compute_volume(surf, poly, settings, name=name, site_sigma_z=site_sigma[0] if site_sigma else None,
                            sigma_source=f"accuracy assessment, RMSEV of {site_sigma[1]} checkpoints" if site_sigma
-                           else "")
+                           else "", base_model=base_model)
+        if getattr(settings, "method", "grid") == "tin":
+            _tin(a, r, surf, poly, settings, cloud)
         out.append((poly, r, settings))
         print(r.summary(units))
     return out
+
+
+def _tin(a, r, surf, poly, settings, cloud) -> None:
+    from .exclusions import raw_of
+    from .surface import POINT_CLOUD_EXT
+    from .tin import tin_for_volume
+    from .volume import apply_tin
+
+    path, kwargs, edits = cloud or (None, None, None)
+    if not path or os.path.splitext(path)[1].lower() not in POINT_CLOUD_EXT or not os.path.exists(path):
+        r.warnings.append("Method TIN needs a point cloud (LAS / LAZ) as the surface; the grid was used.")
+        return
+
+    def prog(msg, frac):
+        if not a.quiet:
+            print(f"\r[{frac * 100:5.1f}%] {r.name}: {msg:<50}", end="", file=sys.stderr, flush=True)
+
+    t = tin_for_volume(r, path, poly, kwargs, surface=raw_of(surf), edits=edits,
+                       exclusion_geom=getattr(surf, "exclusion_geom", None), max_points=settings.tin_max_points,
+                       progress=prog)
+    if not a.quiet:
+        print(file=sys.stderr)
+    apply_tin(r, t)
 
 
 def _write_outputs(a, groups) -> None:
@@ -351,11 +487,112 @@ def _write_outputs(a, groups) -> None:
                 print(f"Wrote {target} ({info['volumes']} volumes{extra})", file=sys.stderr)
 
 
-def _compute_and_write(a, surf, surface_path, jobs):
+def _compute_and_write(a, surf, surface_path, jobs, models=None, cloud=None):
     """Single surface: compute jobs [(name, polygon, VolumeSettings)], print summaries, write outputs."""
-    results = _compute(a, surf, jobs)
+    results = _compute(a, surf, jobs, models=models, cloud=cloud)
     _write_outputs(a, [(None, surf, surface_path, results)])
+    if getattr(a, "out_pdf", None):
+        from types import SimpleNamespace
+
+        from .display import DisplaySettings
+        from .report import ReportMeta, build_report
+        from .units import parse_volume_units
+
+        meta = ReportMeta()
+        if getattr(a, "title", ""):
+            meta.title = a.title
+        vols = [SimpleNamespace(name=r.name, polygon=p, settings=s_, result=r, display=DisplaySettings())
+                for p, r, s_ in results]
+        info = build_report(a.out_pdf, surf, vols, meta, units=parse_volume_units(getattr(a, "units", "yd3,m3")))
+        if not a.quiet:
+            print(f"Report: {a.out_pdf} ({info.get('pages', '?')} pages)", file=sys.stderr)
     return [(p, r) for p, r, _ in results]
+
+
+def _site_models(a, st, surf) -> dict:
+    """The site's surface models that its volumes use (volume surface, Surface Model bases), matched to surf."""
+    from .models import match_surface
+
+    want = {v.settings.base_surface for v in st.volumes if v.settings.base.value == "surface_model"}
+    if st.volume_surface:
+        want.add(st.volume_surface)
+    out = {}
+    for m in st.surface_models:
+        if m.name not in want:
+            continue
+        if not m.path or not os.path.exists(m.path):
+            print(f"Surface model “{m.name}” not found: {m.stored_path or m.path}", file=sys.stderr)
+            continue
+        out[m.name] = match_surface(load_surface(m.path, **(m.kwargs or {})), surf)
+    return out
+
+
+def run_edit_points(a):
+    """Point cloud editing (volcalc.pcedit); prints what was done."""
+    import laspy
+    from shapely.ops import unary_union
+
+    from .pcedit import Selection, box_polygon, edit_point_cloud, next_edit_name
+
+    geom = None
+    if a.polygons:
+        with laspy.open(a.cloud) as r:
+            try:
+                crs = r.header.parse_crs()
+            except Exception:  # noqa: BLE001
+                crs = None
+        polys = [p for _n, p, _ in read_polygons(a.polygons, target_crs=crs)]
+        geom = unary_union(polys)
+    if a.box:
+        x0, y0, x1, y1 = (float(v) for v in a.box.split(","))
+        from shapely.geometry import Polygon
+
+        b = Polygon(box_polygon(x0, y0, x1, y1))
+        geom = b if geom is None else geom.intersection(b)
+    if geom is None and a.zmin is None and a.zmax is None and not a.classes:
+        raise SystemExit("Say which points: --polygons, --box, --zmin/--zmax or --classes")
+    classes = {int(c) for c in a.classes.split(",")} if a.classes else None
+    sel = Selection(polygon=geom, zmin=a.zmin, zmax=a.zmax, classes=classes)
+    out = a.out or next_edit_name(a.cloud)
+    prog = None if a.quiet else (lambda m, f: print(f"\r{m}", end="", file=sys.stderr, flush=True))
+    res = edit_point_cloud(a.cloud, out, sel, a.action, a.new_class, progress=prog)
+    if not a.quiet:
+        print(file=sys.stderr)
+    print(f"{res.summary} ({sel.describe()}): {res.written:,} points written to {res.path}")
+    return res
+
+
+def run_change(a) -> list:
+    """Cut / fill change between two surfaces; prints totals, writes the difference raster."""
+    import json
+
+    from .models import compute_change
+    from .units import VOLUME_UNITS, parse_volume_units
+
+    sa = load_surface(a.a, resolution=a.res, crs=getattr(a, "crs", None))
+    sb = load_surface(a.b, resolution=a.res)
+    units = parse_volume_units(a.units)
+    polys = read_polygons(a.polygons, target_crs=sa.crs) if a.polygons else [("Whole overlap", None, {})]
+    out = []
+    for name, poly, _p in polys:
+        r = compute_change(sa, sb, poly, a.threshold, label=f"{os.path.basename(a.a)} − {os.path.basename(a.b)}")
+        u = r.units
+        conv = "  ".join(f"{r.net_conv[k]:,.1f} {VOLUME_UNITS[k][0]}" for k in units)
+        print(f"{name}: gain {r.gain:,.2f}  loss {r.loss:,.2f}  net {r.net:+,.2f} {u['volume_label']}  ({conv})  "
+              f"over {r.area:,.1f} {u['area_label']}; change {r.dz_min:+.3f} to {r.dz_max:+.3f} {u['z']}")
+        out.append((name, r))
+    if a.out_tif:
+        r = compute_change(sa, sb, None, a.threshold)
+        import rasterio
+
+        with rasterio.open(a.out_tif, "w", driver="GTiff", width=r.dz.shape[1], height=r.dz.shape[0], count=1,
+                           dtype="float32", crs=sa.crs.to_wkt() if sa.crs is not None else None,
+                           transform=r.transform, nodata=-9999, compress="deflate") as ds:
+            ds.write(np.where(np.isfinite(r.dz), r.dz, -9999).astype("float32"), 1)
+    if a.out_json:
+        with open(a.out_json, "w", encoding="utf-8") as f:
+            json.dump({"results": [dict(r.to_dict(), name=n) for n, r in out]}, f, indent=1, default=float)
+    return out
 
 
 def _site_surface(a, project_path, st, override=None):
@@ -380,7 +617,9 @@ def _site_surface(a, project_path, st, override=None):
         raise SystemExit(f"Surface not found{f' for site “{st.name}”' if getattr(a, '_multi', False) else ''}: "
                          f"{missing}. {hint}")
     is_pc = os.path.splitext(path)[1].lower() in POINT_CLOUD_EXT
-    kwargs = dict(st.surface_kwargs) if is_pc else {}
+    kwargs = dict(st.surface_kwargs) if is_pc else {k: v for k, v in st.surface_kwargs.items() if k in ("cleanup", "crs")}
+    if is_pc:  # the project's point edits of the cloud
+        kwargs["edits"] = (getattr(st, "point_edits", None) or {}).get(os.path.abspath(path))
 
     def prog(msg, frac):
         if not a.quiet:
@@ -419,11 +658,32 @@ def run_report(a) -> list:
         if a._multi:
             print(f"== {st.name} ==")
         surf, path = _site_surface(a, a.project, st, override=a.surface)
+        models = _site_models(a, st, surf)
+        if st.volume_surface and st.volume_surface in models:  # volumes from a surface model
+            if not a.quiet:
+                print(f"Volumes from the surface model “{st.volume_surface}”", file=sys.stderr)
+            surf = models[st.volume_surface]
         surf = _with_exclusions(a, surf, st.exclusions)
+        if getattr(a, "out_pdf", None) and st.ortho_path:  # the report's maps show the site's orthophoto
+            from .ortho import attach, read_ortho
+
+            try:
+                from .ortho import OrthoOptions
+
+                attach(surf, *read_ortho(st.ortho_path, surf, options=OrthoOptions.from_dict(st.ortho_options)))
+            except Exception as e:  # noqa: BLE001
+                print(f"Orthophoto not used ({e}).", file=sys.stderr)
+        elif getattr(a, "out_pdf", None) and st.ortho_stored_path and not a.quiet:
+            print(f"Orthophoto not found: {st.ortho_stored_path}", file=sys.stderr)
         from .accuracy import site_sigma_z
 
+        for v in st.volumes:
+            if getattr(a, "method", None):  # --method overrides the project's per-volume method
+                v.settings.method = a.method
         results = _compute(a, surf, [(v.name, v.polygon, v.settings) for v in st.volumes],
-                           site_sigma=site_sigma_z(surf, st.accuracy))
+                           site_sigma=site_sigma_z(surf, st.accuracy), models=models,
+                           cloud=(path, st.surface_kwargs, (getattr(st, "point_edits", None) or {}).get(
+                               os.path.abspath(path)) if path else None))
         groups.append((st, surf, path, results))
     if not groups:
         raise SystemExit("No volumes to compute.")
@@ -481,7 +741,8 @@ def run_profile(a):
         raise SystemExit("--line: give vertices as \"x1,y1 x2,y2 ...\"")
     if len(coords) < 2:
         raise SystemExit("--line needs at least two vertices.")
-    surf = load_surface(a.surface, resolution=a.res, statistic=a.stat, exclude_classes=_int_list(a.exclude_classes) or ())
+    surf = load_surface(a.surface, resolution=a.res, statistic=a.stat, exclude_classes=_int_list(a.exclude_classes) or (),
+                        cleanup=_cleanup(a), crs=getattr(a, "crs", None))
     vols = []
     if a.polygons:
         for name, poly, _p in read_polygons(a.polygons, target_crs=surf.crs):
@@ -540,7 +801,8 @@ def run_accuracy(a) -> dict:
 
     surf = load_surface(a.surface, resolution=a.res, statistic=a.stat,
                         exclude_classes=_int_list(a.exclude_classes) or (),
-                        include_classes=_int_list(a.include_classes), progress=prog)
+                        include_classes=_int_list(a.include_classes), progress=prog,
+                        cleanup=_cleanup(a), crs=getattr(a, "crs", None))
     if not a.quiet:
         print(file=sys.stderr)
     u = units_from_crs(surf.crs)
@@ -656,6 +918,10 @@ def main(argv=None):
         run_report(a)
     elif a.cmd == "profile":
         run_profile(a)
+    elif a.cmd == "edit-points":
+        run_edit_points(a)
+    elif a.cmd == "change":
+        run_change(a)
     elif a.cmd == "selftest":
         sys.exit(0 if run_selftest() else 1)
     elif a.cmd == "gui" or a.cmd is None:

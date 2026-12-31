@@ -104,8 +104,9 @@ def test_layers_panel(tmp_path):
     def rows():
         app.processEvents()
         w._refresh_layers()
-        t = w.layers.tree
-        return {t.topLevelItem(i).data(0, Qt.UserRole): t.topLevelItem(i) for i in range(t.topLevelItemCount())}
+        # every layer row (under the Point Clouds / Surfaces / Images / Vectors / Analysis headings)
+        return {it.data(0, Qt.UserRole): it for it in w.layers._all_items()
+                if int(it.data(1, Qt.UserRole)) == -1 and not str(it.data(0, Qt.UserRole)).startswith("group:")}
 
     assert set(rows()) == {"surface", "volumes"}
     # contours: added from the + menu, hidden with the tick, removed with Remove
@@ -211,3 +212,34 @@ def test_map_labels_are_prerendered_images():
     t2 = m._text("1", 0, 0, anchor=(-0.3, 1.2))
     assert t2.boundingRect().left() > 0 and t2.boundingRect().bottom() < 0  # up and to the right of the point
     assert t.flags() & t.GraphicsItemFlag.ItemIgnoresTransformations
+
+
+def test_heading_tick_sets_its_layers():
+    """A heading (Point Clouds, Surfaces…) has a tick: unticking it hides every layer in it; it shows partly
+    ticked when only some are shown. Its right-click offers what goes in it."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication
+
+    from volcalc.gui.layers import Layer, LayersPanel
+
+    QApplication.instance() or QApplication([])
+    p = LayersPanel(fill=True)
+    seen = []
+    p.toggled.connect(lambda k, i, on: seen.append((k, i, on)))
+    p.set_layers([Layer("group:surfaces", "Surfaces", "", True, group=True,
+                        children=[Layer("surface", "★ a"), Layer("model:0", "b", checked=False)]),
+                  Layer("group:vectors", "Vectors", "", True, group=True,
+                        children=[Layer("volumes", "Volumes", children=[Layer("volume", "v1")])])])
+    g = p.tree.topLevelItem(0)
+    assert g.checkState(0) == Qt.PartiallyChecked and g.child(1).data(0, Qt.UserRole) == "model:0"
+    g.setCheckState(0, Qt.Unchecked)
+    assert seen == [("surface", -1, False)] and g.child(0).checkState(0) == Qt.Unchecked
+    seen.clear()
+    g.setCheckState(0, Qt.Checked)
+    assert sorted(seen) == [("model:0", -1, True), ("surface", -1, True)]
+    seen.clear()
+    g.child(0).setCheckState(0, Qt.Unchecked)  # a layer: the heading follows
+    assert seen == [("surface", -1, False)] and g.checkState(0) == Qt.PartiallyChecked
+    assert [ly.key for ly in p.layer_list()] == ["surface", "model:0", "volumes"]
+    assert p.item("volumes", 0).text(0) == "v1"  # a volume keeps its (layer, index) identity

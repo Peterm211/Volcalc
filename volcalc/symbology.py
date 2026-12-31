@@ -11,7 +11,7 @@ PALETTES = [("viridis", "Viridis"), ("turbo", "Turbo (rainbow)"), ("gist_earth",
             ("RdYlBu_r", "Blue–red"), ("Greys_r", "Greyscale")]
 
 MAP_MODES = [("hillshade", "Hillshade"), ("hillshade_colour", "Hillshade (colour)"), ("elevation", "Elevation"),
-             ("intensity", "Intensity"), ("rgb", "RGB (true colour)")]
+             ("intensity", "Intensity"), ("rgb", "RGB (true colour)"), ("ortho", "Orthophoto")]
 DEFAULT_MAP_STYLE = {"mode": "hillshade",
                      "palettes": {"elevation": "gist_earth", "intensity": "Greys_r"},
                      "shade": {"elevation": True, "intensity": False, "rgb": False}}
@@ -43,6 +43,8 @@ def available_map_modes(surface) -> set:
         out.add("intensity")
     if getattr(surface, "rgb", None) is not None:
         out.add("rgb")
+    if getattr(surface, "ortho", None) is not None:
+        out.add("ortho")
     return out
 
 
@@ -121,6 +123,13 @@ def map_rgb(surface, style=None, max_cells: int = 1_000_000):
         cmap = matplotlib.colormaps[st["palettes"]["intensity"]]
         rgb = _ramp(cmap, (np.where(have, it, lo) - lo) / (hi - lo))
         legend = {"label": "Intensity", "vmin": lo, "vmax": hi, "palette": st["palettes"]["intensity"]}
+    elif mode == "ortho":  # on the display grid (the map shows the image itself, see ortho_map_image)
+        from .ortho import on_grid
+
+        c = on_grid(surface, tr, z.shape)
+        have = c[..., 3] > 0
+        rgb = c[..., :3].astype(np.float32) / 255.0
+        valid = valid | have
     else:  # rgb
         c = surface.rgb[::step, ::step][: z.shape[0], : z.shape[1]]
         have = (c[..., 3] > 0) & valid
@@ -140,3 +149,12 @@ def palette_strip(palette: str, width: int = 120, height: int = 12) -> np.ndarra
 
     row = (matplotlib.colormaps[palette](np.linspace(0, 1, width))[:, :3] * 255).astype(np.uint8)
     return np.ascontiguousarray(np.repeat(row[None], height, axis=0))
+
+
+def ortho_map_image(surface, max_pixels: int):
+    """The orthophoto for the 2D map, at most max_pixels: (rgba uint8, transform), or None."""
+    from .ortho import limited
+
+    if getattr(surface, "ortho", None) is None:
+        return None
+    return limited(surface.ortho, surface.ortho_transform, max_pixels)

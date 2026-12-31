@@ -66,21 +66,29 @@ def save_surface_cache(path: str, surface: Surface, fp: Optional[dict]) -> int:
             "cache_version": CACHE_VERSION,
         }, default=float)),
     }
-    if surface.display_xyz is not None and len(surface.display_xyz):
-        origin = surface.display_xyz.mean(axis=0)
+    from types import SimpleNamespace
+
+    d = surface.__dict__.get("_display_as_read")  # the points as read (point edits are applied after loading)
+    d = SimpleNamespace(**d) if d else surface
+    if d.display_xyz is not None and len(d.display_xyz):
+        origin = d.display_xyz.mean(axis=0)
         arrays["disp_origin"] = origin
-        arrays["disp_xyz"] = (surface.display_xyz - origin).astype(np.float32)
-        arrays["disp_rgb"] = np.asarray(surface.display_rgb, dtype=np.uint8)
-        if surface.display_intensity is not None:
-            arrays["disp_int"] = np.asarray(surface.display_intensity, dtype=np.float32)
-        if surface.display_class is not None:
-            arrays["disp_cls"] = np.asarray(surface.display_class, dtype=np.uint8)
+        arrays["disp_xyz"] = (d.display_xyz - origin).astype(np.float32)
+        arrays["disp_rgb"] = np.asarray(d.display_rgb, dtype=np.uint8)
+        if d.display_intensity is not None:
+            arrays["disp_int"] = np.asarray(d.display_intensity, dtype=np.float32)
+        if d.display_class is not None:
+            arrays["disp_cls"] = np.asarray(d.display_class, dtype=np.uint8)
+        if getattr(d, "display_index", None) is not None:
+            arrays["disp_idx"] = np.asarray(d.display_index, dtype=np.int64)
     if surface.intensity is not None:
         arrays["intensity"] = np.asarray(surface.intensity, dtype=np.float32)
     if getattr(surface, "rgb", None) is not None:
         arrays["rgb"] = np.asarray(surface.rgb, dtype=np.uint8)
     if surface.filled_mask is not None:
         arrays["filled_mask"] = np.packbits(np.asarray(surface.filled_mask, bool), axis=None)
+    if getattr(surface, "removed_mask", None) is not None:
+        arrays["removed_mask"] = np.packbits(np.asarray(surface.removed_mask, bool), axis=None)
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=".vccache-", suffix=".tmp", dir=d)
     try:
@@ -117,17 +125,24 @@ def load_surface_cache(path: str) -> Surface:
             disp_rgb = npz["disp_rgb"]
         disp_int = npz["disp_int"] if "disp_int" in npz else None  # caches from 0.6+
         disp_cls = npz["disp_cls"] if "disp_cls" in npz else None
+        disp_idx = npz["disp_idx"] if "disp_idx" in npz else None  # 0.9+: the points' order in the file
         intensity = npz["intensity"].astype(np.float32) if "intensity" in npz else None  # caches from 0.5+
         rgb = npz["rgb"] if "rgb" in npz else None  # caches from 0.7+
-        filled_mask = None
+        filled_mask = removed_mask = None
         if "filled_mask" in npz:
             filled_mask = np.unpackbits(npz["filled_mask"], count=z.size).reshape(z.shape).astype(bool)
+        if "removed_mask" in npz:  # surface cleanup (0.8+)
+            removed_mask = np.unpackbits(npz["removed_mask"], count=z.size).reshape(z.shape).astype(bool)
     crs = CRS.from_wkt(meta["crs_wkt"]) if meta.get("crs_wkt") else None
     surf = Surface(z, Affine(a, b, c, d, e, f), crs, source=meta.get("source", ""), kind=meta.get("kind", "dem"),
                    display_xyz=disp_xyz, display_rgb=disp_rgb, info=meta.get("info") or {},
                    intensity=intensity, filled_mask=filled_mask, display_intensity=disp_int,
-                   display_class=disp_cls, rgb=rgb)
+                   display_class=disp_cls, rgb=rgb, removed_mask=removed_mask)
+    surf.display_index = disp_idx
     surf.info["from_cache"] = os.path.basename(path)
+    from .surface import reattach_reprojection
+
+    reattach_reprojection(surf)
     return surf
 
 

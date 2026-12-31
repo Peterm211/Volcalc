@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFileDialog
 
 from ..project import PROJECT_EXT
 from ..project_folder import free_space, human_size, safe_name
+from .info import with_info
 
 
 class ProjectDialog(QDialog):
@@ -42,12 +43,12 @@ class ProjectDialog(QDialog):
         self.chk_folder.setToolTip("A folder named after the project, holding the project file, the processed "
                                    "surface and data/, exports/ and reports/ folders. Paths are stored relative to "
                                    "the project, so the whole folder can be moved, zipped or shared.")
-        lay.addWidget(self.chk_folder)
+        lay.addWidget(with_info(self.chk_folder, self.chk_folder.toolTip()))
         self.chk_copy = QCheckBox("Copy the project's data files into its data folder")
         self.chk_copy.setChecked(copy_data)
         self.chk_copy.setToolTip("Surfaces (with their world files, overviews and LAS indexes), orthophotos and the "
                                  "report logo are copied; the originals are not changed or moved.")
-        lay.addWidget(self.chk_copy)
+        lay.addWidget(with_info(self.chk_copy, self.chk_copy.toolTip()))
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(["File", "Used as", "Size"])
         self.tree.setRootIsDecorated(False)
@@ -65,7 +66,9 @@ class ProjectDialog(QDialog):
         lay.addWidget(self.tree)
         self.chk_cache = QCheckBox("Save the processed surface with the project (opens faster)")
         self.chk_cache.setChecked(save_cache)
-        lay.addWidget(self.chk_cache)
+        lay.addWidget(with_info(self.chk_cache, "Saves the gridded surface (a .vccache file) next to the project, so "
+                                "it opens in seconds instead of re-reading the point cloud. It is rebuilt "
+                                "automatically if the source file or the processing settings change."))
         self.preview = QLabel()
         self.preview.setWordWrap(True)
         self.preview.setTextInteractionFlags(Qt.TextSelectableByMouse)

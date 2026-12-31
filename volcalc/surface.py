@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
@@ -36,8 +37,12 @@ class Surface:
     intensity: Optional[np.ndarray] = None  # point clouds: mean LiDAR intensity per cell (NaN = no points)
     display_intensity: Optional[np.ndarray] = None  # per display point (float32), for 3D colouring
     display_class: Optional[np.ndarray] = None  # per display point (uint8 ASPRS class)
+    display_index: Optional[np.ndarray] = None  # per display point: its index in the file (point edits)
     filled_mask: Optional[np.ndarray] = None  # True where the elevation was interpolated across a gap
     rgb: Optional[np.ndarray] = None  # point clouds with colour: mean RGB per cell, uint8 (rows, cols, 4); alpha 0 = no points
+    removed_mask: Optional[np.ndarray] = None  # True where cleanup removed noise or an object (then interpolated)
+    ortho: Optional[np.ndarray] = None  # orthophoto, uint8 (r, c, 4) on its own north-up grid (alpha 0 = none)
+    ortho_transform: Optional[Affine] = None
 
     def __post_init__(self):
         t = self.transform
@@ -51,6 +56,8 @@ class Surface:
                 self.filled_mask = self.filled_mask[::-1].copy()
             if self.rgb is not None:
                 self.rgb = self.rgb[::-1].copy()
+            if self.removed_mask is not None:
+                self.removed_mask = self.removed_mask[::-1].copy()
             rows = self.z.shape[0]
             self.transform = Affine(t.a, 0, t.c, 0, -t.e, t.f + t.e * rows)
 
@@ -99,7 +106,9 @@ class Surface:
         if c1 <= c0 or r1 <= r0:
             raise ValueError("Polygon does not overlap the surface.")
         t = self.transform @ Affine.translation(c0, r0)
-        return Surface(self.z[r0:r1, c0:c1].copy(), t, self.crs, self.source, self.kind, info=self.info)
+        rm = self.removed_mask[r0:r1, c0:c1].copy() if self.removed_mask is not None else None
+        return Surface(self.z[r0:r1, c0:c1].copy(), t, self.crs, self.source, self.kind, info=self.info,
+                       removed_mask=rm, ortho=self.ortho, ortho_transform=self.ortho_transform)
 
     # ------------------------------------------------------------------ sampling
     def _bilinear_arrays(self):
@@ -175,16 +184,6 @@ _SMALL_GAP = 32  # gaps whose bounding box fits in this many cells are filled ti
 _PAIRS = (((-1, 0), (1, 0)), ((0, -1), (0, 1)), ((-1, -1), (1, 1)), ((-1, 1), (1, -1)))
 
 
-def _shift(a, dr, dc, fill):
-    """a shifted so out[r, c] = a[r + dr, c + dc] (out-of-range -> fill)."""
-    out = np.full_like(a, fill)
-    rows, cols = a.shape
-    rs, re_ = max(0, -dr), min(rows, rows - dr)
-    cs, ce = max(0, -dc), min(cols, cols - dc)
-    out[rs:re_, cs:ce] = a[rs + dr:re_ + dr, cs + dc:ce + dc]
-    return out
-
-
 def _interp_cells(z, valid, targets, r0, r1, c0, c1):
     """Linear (TIN) interpolation of target cells inside window [r0:r1, c0:c1] from the valid cells
     that border the gaps in that window; nearest value where the TIN does not reach."""
@@ -217,27 +216,35 @@ def _line_fill(z, valid, target, max_span):
     the row and in the column; the two are averaged with weight 1/span^2 so the shorter crossing
     dominates. Returns (values grid, mask of cells that could be filled).
     """
-    num = np.zeros(z.shape)
-    wsum = np.zeros(z.shape)
     tr0, tc0 = np.nonzero(target)
+    # sums per target cell (not whole grids): the same additions in the same order
+    num = np.zeros(len(tr0))
+    wsum = np.zeros(len(tr0))
+    it = np.int32 if max(z.shape) < 2**31 - 1 else np.int64
     for axis in (1, 0):
         n = z.shape[axis]
-        ar = np.arange(n).reshape((1, n) if axis == 1 else (n, 1))
-        left = np.maximum.accumulate(np.where(valid, ar, -1), axis=axis)
-        right = np.flip(np.minimum.accumulate(np.flip(np.where(valid, ar, n), axis), axis=axis), axis)
-        lo, hi = left[tr0, tc0], right[tr0, tc0]
+        ar = np.arange(n, dtype=it).reshape((1, n) if axis == 1 else (n, 1))
+        left = np.maximum.accumulate(np.where(valid, ar, it(-1)), axis=axis)
+        lo = left[tr0, tc0].astype(np.int64)
+        del left
+        right = np.flip(np.minimum.accumulate(np.flip(np.where(valid, ar, it(n)), axis), axis=axis), axis)
+        hi = right[tr0, tc0].astype(np.int64)
+        del right
         ok = (lo >= 0) & (hi < n) & (hi - lo <= max_span)
-        tr, tc, lo, hi = tr0[ok], tc0[ok], lo[ok], hi[ok]
+        k = np.flatnonzero(ok)
+        tr, tc, lo, hi = tr0[k], tc0[k], lo[k], hi[k]
         pos = tc if axis == 1 else tr
         zl = z[tr, lo] if axis == 1 else z[lo, tc]
         zh = z[tr, hi] if axis == 1 else z[hi, tc]
         span = (hi - lo).astype(float)
         w = 1.0 / span**2
-        num[tr, tc] += (zl + (zh - zl) * (pos - lo) / span) * w
-        wsum[tr, tc] += w
-    filled = target & (wsum > 0)
+        num[k] += (zl + (zh - zl) * (pos - lo) / span) * w
+        wsum[k] += w
+    good = wsum > 0
+    filled = np.zeros(z.shape, bool)
+    filled[tr0[good], tc0[good]] = True
     vals = np.full(z.shape, np.nan)
-    vals[filled] = num[filled] / wsum[filled]
+    vals[tr0[good], tc0[good]] = num[good] / wsum[good]
     return vals, filled
 
 
@@ -272,20 +279,28 @@ def fill_voids(z: np.ndarray, where: Optional[np.ndarray] = None,
     # 1. isolated single cells: all 8 neighbours valid (8-connected component of size 1)
     lab, n_lab = ndimage.label(target, structure=np.ones((3, 3)))
     sizes = np.bincount(lab.ravel(), minlength=n_lab + 1)
-    single = target & (sizes[lab] == 1)
+    single = target & (sizes == 1)[lab]
     if single.any():
-        zv = np.where(valid, z, 0.0)
-        acc = np.zeros_like(z)
-        npair = np.zeros(z.shape)
+        # only at the single cells themselves (not shifted copies of the whole grid): same sums, same order
+        sr, sc = np.nonzero(single)
+        rows_, cols_ = z.shape
+        acc = np.zeros(len(sr), dtype=z.dtype)
+        npair = np.zeros(len(sr))
         for (a, b) in _PAIRS:
-            va = _shift(valid, a[0], a[1], False)
-            vb = _shift(valid, b[0], b[1], False)
-            ok = va & vb
-            acc += np.where(ok, (_shift(zv, a[0], a[1], 0.0) + _shift(zv, b[0], b[1], 0.0)) / 2, 0.0)
+            ra, ca, rb, cb = sr + a[0], sc + a[1], sr + b[0], sc + b[1]
+            inside = ((ra >= 0) & (ra < rows_) & (ca >= 0) & (ca < cols_)
+                      & (rb >= 0) & (rb < rows_) & (cb >= 0) & (cb < cols_))
+            ok = np.zeros(len(sr), bool)
+            ii = np.flatnonzero(inside)
+            ok[ii] = valid[ra[ii], ca[ii]] & valid[rb[ii], cb[ii]]
+            jj = np.flatnonzero(ok)
+            acc[jj] += (z[ra[jj], ca[jj]] + z[rb[jj], cb[jj]]) / 2
             npair += ok
-        good = single & (npair > 0)
-        out[good] = acc[good] / npair[good]
-        done += int(good.sum())
+        g = npair > 0
+        out[sr[g], sc[g]] = acc[g] / npair[g]
+        good = np.zeros(z.shape, bool)
+        good[sr[g], sc[g]] = True
+        done += int(g.sum())
         report("Filling single-cell gaps")
         # cells without a complete pair (edge of the grid) fall through to the general passes
         target = target & ~good
@@ -308,7 +323,9 @@ def fill_voids(z: np.ndarray, where: Optional[np.ndarray] = None,
         # 2. small gaps: linear interpolation across the gap along rows and columns
         if small_by_tile:
             small_labels = np.array([k for comps in small_by_tile.values() for k, _ in comps])
-            small_mask = target & np.isin(lab, small_labels)
+            is_small = np.zeros(n_lab + 1, bool)  # by label: a lookup, not np.isin over the whole grid
+            is_small[small_labels] = True
+            small_mask = target & is_small[lab]
             vals, ok = _line_fill(z, valid, small_mask, max_span=_SMALL_GAP + 1)
             out[ok] = vals[ok]
             done += int(ok.sum())
@@ -351,11 +368,102 @@ def load_surface(path: str, **kwargs) -> Surface:
     ext = os.path.splitext(path)[1].lower()
     if ext in POINT_CLOUD_EXT:
         return load_point_cloud(path, **kwargs)
-    dem_kwargs = {k: v for k, v in kwargs.items() if k in ("band", "progress")}
+    dem_kwargs = {k: v for k, v in kwargs.items() if k in ("band", "progress", "cleanup", "crs")}
     return load_dem(path, **dem_kwargs)
 
 
-def load_dem(path: str, band: int = 1, progress: ProgressFn = None) -> Surface:
+def _defined_crs(file_crs, crs, info: dict):
+    """The coordinate system to use: the one defined (load option `crs`) over the file's own. Notes both."""
+    if not crs:
+        return file_crs
+    from .crs import NONE, parse
+
+    info["file_crs"] = file_crs.name if file_crs is not None else None
+    info["crs_defined"] = True
+    return None if crs == NONE else parse(crs)
+
+
+def local_projected(crs, bounds):
+    """For a latitude / longitude coordinate system: (the UTM zone at the middle of `bounds` on the same datum,
+    a Transformer lon/lat -> that UTM, always x/y), the vertical part kept. None for a projected system.
+    VolCalc measures in a projected system, so distances, areas and volumes come out in metres."""
+    if crs is None:
+        return None
+    from pyproj import CRS, Transformer
+
+    from .vdatum import horizontal_part, make_3d, vertical_part
+
+    h = horizontal_part(crs)
+    if h is None or not h.is_geographic:
+        return None
+    lon, lat = (bounds[0] + bounds[2]) / 2.0, (bounds[1] + bounds[3]) / 2.0
+    if not (-180 <= lon <= 180 and -90 <= lat <= 90):
+        return None
+    name = (h.datum.name if h.datum is not None else "") or ""
+    utm = None
+    try:
+        from pyproj.aoi import AreaOfInterest
+        from pyproj.database import query_utm_crs_info
+
+        dn = "NAD83" if "1983" in name or "NAD83" in name else "NAD27" if "1927" in name else "WGS 84"
+        infos = query_utm_crs_info(datum_name=dn, area_of_interest=AreaOfInterest(lon, lat, lon, lat))
+        if infos:
+            utm = CRS.from_authority(infos[0].auth_name, infos[0].code)
+    except Exception:  # noqa: BLE001
+        utm = None
+    if utm is None:
+        zone = int((lon + 180) // 6) % 60 + 1
+        utm = CRS.from_epsg((32600 if lat >= 0 else 32700) + zone)
+    tf = Transformer.from_crs(h, utm, always_xy=True)
+    v = vertical_part(crs)
+    target = make_3d(utm, v) if v is not None else utm
+    return target, tf
+
+
+def _file_to_site_from(tf):
+    def to_site(x, y, z):
+        x, y = tf.transform(np.asarray(x, float), np.asarray(y, float))
+        return np.asarray(x), np.asarray(y), np.asarray(z, float)
+
+    return to_site
+
+
+def reattach_reprojection(surf) -> None:
+    """After a surface is read back from a cache: how its point cloud file maps onto it (lat/long files)."""
+    w = (getattr(surf, "info", None) or {}).get("reprojected_from_wkt")
+    if not w or surf.crs is None:
+        return
+    from pyproj import CRS, Transformer
+
+    from .vdatum import horizontal_part
+
+    surf.file_to_site = _file_to_site_from(Transformer.from_crs(horizontal_part(CRS.from_wkt(w)),
+                                                                horizontal_part(surf.crs), always_xy=True))
+
+
+def _reproject_dem(z, transform, crs):
+    """A lat/long DEM resampled (bilinear) into the local UTM zone; (z, transform, crs, note) or None."""
+    import rasterio
+    from rasterio.warp import Resampling, calculate_default_transform, reproject
+
+    h, w = z.shape
+    b = rasterio.transform.array_bounds(h, w, transform)  # (west, south, east, north)
+    lp = local_projected(crs, b)
+    if lp is None:
+        return None
+    target, _tf = lp
+    from .vdatum import horizontal_part
+
+    src_h, dst_h = horizontal_part(crs), horizontal_part(target)
+    dst_t, dw, dh = calculate_default_transform(src_h.to_wkt(), dst_h.to_wkt(), w, h, *b)
+    out = np.full((dh, dw), np.nan, dtype="float64")
+    reproject(z, out, src_transform=transform, src_crs=src_h.to_wkt(), dst_transform=dst_t, dst_crs=dst_h.to_wkt(),
+              resampling=Resampling.bilinear, src_nodata=np.nan, dst_nodata=np.nan)
+    return out, dst_t, target
+
+
+def load_dem(path: str, band: int = 1, progress: ProgressFn = None, cleanup: Optional[dict] = None,
+             crs=None) -> Surface:
     import rasterio
     from pyproj import CRS
 
@@ -364,12 +472,43 @@ def load_dem(path: str, band: int = 1, progress: ProgressFn = None) -> Surface:
     with rasterio.open(path) as ds:
         z = ds.read(band, masked=True).astype("float64").filled(np.nan)
         transform = ds.transform
-        crs = CRS.from_wkt(ds.crs.to_wkt()) if ds.crs else None
+        file_crs = CRS.from_wkt(ds.crs.to_wkt()) if ds.crs else None
+    info = {}
+    crs = _defined_crs(file_crs, crs, info)
+    rp = _reproject_dem(z, transform, crs) if crs is not None else None
+    if rp is not None:
+        if progress:
+            progress("Reprojecting from latitude / longitude", 0.3)
+        z, transform, utm = rp
+        info.update(reprojected_from=crs.name, reprojected_from_wkt=crs.to_wkt(), reprojected_to=utm.name)
+        crs = utm
     surf = Surface(z, transform, crs, source=path, kind="dem")
-    surf.info = {"cells": int(z.size), "valid_cells": int(np.isfinite(z).sum()), "resolution": surf.dx}
+    surf.info = {"cells": int(z.size), "valid_cells": int(np.isfinite(z).sum()), "resolution": surf.dx, **info}
+    _clean_dem(surf, cleanup, progress)
     if progress:
         progress("DEM loaded", 1.0)
     return surf
+
+
+def _clean_dem(surf: Surface, cleanup: Optional[dict], progress: ProgressFn = None):
+    """Noise and object removal on a loaded DEM (cleanup settings dict); removed cells are interpolated."""
+    from .cleanup import CleanupSettings, clean_grid
+    from .units import units_from_crs
+
+    st = CleanupSettings.from_dict(cleanup) if cleanup else None
+    if st is None or not st.needs_reference:
+        return
+    if progress:
+        progress("Removing noise and objects", 0.5)
+    u = units_from_crs(surf.crs)
+    z, removed, counts = clean_grid(surf.z, surf.transform, st, u.xy_to_m or 1.0, u.z_to_m or 1.0)
+    if removed.any():
+        z, _n = fill_voids(z, where=removed)
+        surf.z = z
+        surf.removed_mask = removed
+    cell_area = abs(surf.transform.a * surf.transform.e)
+    surf.info["cleanup"] = {"settings": st.to_dict(), "noise_cells": counts["noise_cells"],
+                            "object_cells": counts["object_cells"], "removed_area": float(removed.sum() * cell_area)}
 
 
 def _nice_resolution(r: float) -> float:
@@ -397,6 +536,9 @@ def load_point_cloud(
     max_display_points: int = 1_500_000,
     chunk_size: int = 5_000_000,
     progress: ProgressFn = None,
+    cleanup: Optional[dict] = None,
+    crs=None,
+    edits=None,
 ) -> Surface:
     """Grid a LAS/LAZ point cloud into a Surface.
 
@@ -404,8 +546,21 @@ def load_point_cloud(
                or 'tin' (Delaunay of all filtered points sampled at cell centres).
     Gaps inside the data are filled by linear interpolation when fill_gaps=True;
     the number of filled cells is recorded in info['filled_cells'].
+    cleanup: CleanupSettings as a dict (volcalc.cleanup): point filters, noise removal, objects on top removed.
+    edits: pcedit.PointEdits kept with the project (deleted points, class changes), applied as the points are read
+           (a digest string, as stored in the load options, is ignored: the caller passes the edits themselves).
     """
     import laspy
+
+    if isinstance(edits, str) or (edits is not None and edits.empty):
+        edits = None
+
+    from .cleanup import CleanupSettings, attribute_mask, reference_mask
+    from .units import units_from_crs
+
+    cst = CleanupSettings.from_dict(cleanup) if cleanup else None
+    if cst is not None and not cst.active:
+        cst = None
 
     if statistic not in GRID_STATISTICS:
         raise ValueError(f"statistic must be one of {GRID_STATISTICS}")
@@ -416,10 +571,19 @@ def load_point_cloud(
         hdr = reader.header
         n_total = int(hdr.point_count)
         try:
-            crs = hdr.parse_crs()
+            file_crs = hdr.parse_crs()
         except Exception:  # noqa: BLE001
-            crs = None
+            file_crs = None
+        crs_info = {}
+        crs = _defined_crs(file_crs, crs, crs_info)
         hb = (hdr.mins[0], hdr.mins[1], hdr.maxs[0], hdr.maxs[1])
+        lp = local_projected(crs, hb)
+        tf = None
+        if lp is not None:  # latitude / longitude: measured in the local UTM zone (metres)
+            utm, tf = lp
+            crs_info.update(reprojected_from=crs.name, reprojected_from_wkt=crs.to_wkt(), reprojected_to=utm.name)
+            hb = tuple(tf.transform_bounds(*hb, densify_pts=21))
+            crs = utm
         res = float(resolution) if resolution else estimate_resolution(n_total, hb)
         x0 = math.floor(hb[0] / res) * res
         ytop = math.ceil(hb[3] / res) * res
@@ -430,69 +594,124 @@ def load_point_cloud(
         if rows * cols > 400_000_000:
             raise MemoryError(f"Grid would be {rows}x{cols}; choose a coarser resolution.")
 
+        ref = None
+        kept = None
+        if cst is not None and cst.needs_reference:
+            u = units_from_crs(crs)
+            # cleanup reads the file twice; when its points fit easily in memory the first read is kept, so the
+            # file is decompressed once (decompressing is most of a load's time)
+            kept = [] if _fits_in_memory(int(hdr.point_format.size) * n_total) else None
+            ref = _reference_pass(path, cst, exclude, include, res, x0, ytop, hb, chunk_size, n_total,
+                                  u.xy_to_m or 1.0, u.z_to_m or 1.0, progress, float(hdr.mins[2]), edits, tf,
+                                  keep=kept)
+        dropped_noise = dropped_obj = dropped_filter = 0
+        drop_cnt = np.zeros(rows * cols, dtype=np.int64) if ref is not None else None
+        pass_frac, pass_off = (0.45, 0.35) if ref is not None else (0.8, 0.0)
+
         need_all = statistic in ("median", "tin")
-        ssum = np.zeros(rows * cols)
-        cnt = np.zeros(rows * cols, dtype=np.int64)
-        zmax = np.full(rows * cols, -np.inf)
-        zmin = np.full(rows * cols, np.inf)
+        ncell = rows * cols
+        ssum = np.zeros(ncell)
+        cnt = np.zeros(ncell, dtype=np.int64)
+        zmax = np.full(ncell, -np.inf) if statistic == "max" else None  # only for the statistic that uses them
+        zmin = np.full(ncell, np.inf) if statistic == "min" else None
+        excl_lut = _class_lut(exclude)
+        incl_lut = _class_lut(include) if include is not None else None
         keep_xyz = []
         has_int = "intensity" in set(hdr.point_format.dimension_names)
         isum = np.zeros(rows * cols) if has_int else None
-        icnt = np.zeros(rows * cols, dtype=np.int64) if has_int else None
-        disp_xyz, disp_rgb, disp_int, disp_cls = [], [], [], []
+        disp_xyz, disp_rgb, disp_int, disp_cls, disp_idx = [], [], [], [], []
         names = set(hdr.point_format.dimension_names)
         rgb_real = {"red", "green", "blue"} <= names
         csum = np.zeros((3, rows * cols)) if rgb_real else None  # colour image (2D map symbology)
-        ccnt = np.zeros(rows * cols, dtype=np.int64) if rgb_real else None
+        # one count per cell serves the grid, the intensity and colour images and the cleanup's kept points
+        # (they all count the same points)
         cmax = 0.0
         class_counts: dict[int, int] = {}
         p_disp = min(1.0, max_display_points / max(n_total, 1))
         rng = np.random.default_rng(0)
         done = 0
 
-        for chunk in reader.chunk_iterator(chunk_size):
+        for chunk in (_drain(kept) if kept is not None else reader.chunk_iterator(chunk_size)):
+            start = done
             x = np.asarray(chunk.x, float)
             y = np.asarray(chunk.y, float)
+            if tf is not None:
+                x, y = (np.asarray(v) for v in tf.transform(x, y))
             z = np.asarray(chunk.z, float)
-            cls = np.asarray(chunk.classification, int)
-            u, c = np.unique(cls, return_counts=True)
-            for ui, ci in zip(u, c):
-                class_counts[int(ui)] = class_counts.get(int(ui), 0) + int(ci)
-            m = ~np.isin(cls, list(exclude)) if exclude else np.ones(len(x), bool)
+            cls = np.asarray(chunk.classification)
+            alive = None
+            if edits is not None:
+                cls = edits.classes(start, cls.astype(int))
+                alive = edits.alive(start, len(x))
+            cl = cls if alive is None else cls[alive]
+            if cl.dtype == np.uint8:  # LAS classes are 0..255: a count per class value, no sort
+                bc = np.bincount(cl, minlength=256)
+                for ui in np.flatnonzero(bc):
+                    class_counts[int(ui)] = class_counts.get(int(ui), 0) + int(bc[ui])
+            else:
+                u, c = np.unique(cl, return_counts=True)
+                for ui, ci in zip(u, c):
+                    class_counts[int(ui)] = class_counts.get(int(ui), 0) + int(ci)
+            m = ~_in_classes(cls, exclude, excl_lut) if exclude else np.ones(len(x), bool)
+            if alive is not None:
+                m &= alive
             if include is not None:
-                m &= np.isin(cls, list(include))
+                m &= _in_classes(cls, include, incl_lut)
+            if cst is not None and cst.filters_points:
+                fm = attribute_mask(chunk, cst, z)
+                dropped_filter += int((m & ~fm).sum())
+                m &= fm
+            if ref is not None:
+                sub = np.flatnonzero(m)
+                keep, noi, obj = reference_mask(ref, x[sub], y[sub], z[sub])
+                dropped_noise += int(noi.sum())
+                dropped_obj += int(obj.sum())
+                gone = sub[~keep]
+                if len(gone):
+                    gc = np.clip(((x[gone] - x0) / res).astype(np.int64), 0, cols - 1)
+                    gr = np.clip(((ytop - y[gone]) / res).astype(np.int64), 0, rows - 1)
+                    _acc_count(drop_cnt, gr * cols + gc)
+                m[gone] = False
             x, y, z = x[m], y[m], z[m]
             col = np.clip(((x - x0) / res).astype(np.int64), 0, cols - 1)
             row = np.clip(((ytop - y) / res).astype(np.int64), 0, rows - 1)
             idx = row * cols + col
-            if has_int:  # intensity image (used to find survey targets)
-                isum += np.bincount(idx, weights=np.asarray(chunk.intensity, float)[m], minlength=rows * cols)
-                icnt += np.bincount(idx, minlength=rows * cols)
-            if rgb_real:
-                for k, ch in enumerate((chunk.red, chunk.green, chunk.blue)):
-                    v = np.asarray(ch, float)[m]
-                    if v.size:
+            # the cells a chunk touches are a narrow band of the grid: count over that band, not the whole grid
+            lo = int(idx.min()) if len(idx) else 0
+            band = slice(lo, int(idx.max()) + 1 if len(idx) else 0)
+            rel = idx - lo
+            nb = band.stop - band.start
+            n_here = np.bincount(rel, minlength=nb) if len(idx) else None
+            if n_here is not None:
+                cnt[band] += n_here
+                if has_int:  # intensity image (used to find survey targets)
+                    isum[band] += np.bincount(rel, weights=np.asarray(chunk.intensity, float)[m], minlength=nb)
+                if rgb_real:
+                    for k, ch in enumerate((chunk.red, chunk.green, chunk.blue)):
+                        v = np.asarray(ch, float)[m]
                         cmax = max(cmax, float(v.max()))
-                    csum[k] += np.bincount(idx, weights=v, minlength=rows * cols)
-                ccnt += np.bincount(idx, minlength=rows * cols)
+                        csum[k][band] += np.bincount(rel, weights=v, minlength=nb)
             if need_all:
                 keep_xyz.append(np.column_stack([x, y, z]))
-            else:
-                ssum += np.bincount(idx, weights=z, minlength=rows * cols)
-                cnt += np.bincount(idx, minlength=rows * cols)
-                np.maximum.at(zmax, idx, z)
-                np.minimum.at(zmin, idx, z)
+            elif n_here is not None:
+                ssum[band] += np.bincount(rel, weights=z, minlength=nb)
+                if zmax is not None:
+                    np.maximum.at(zmax, idx, z)
+                if zmin is not None:
+                    np.minimum.at(zmin, idx, z)
             # display subset
-            sel = rng.random(len(x)) < p_disp
+            sel = rng.random(len(x)) < p_disp if p_disp < 1.0 else np.ones(len(x), bool)
             if sel.any():
+                ids = np.flatnonzero(m)[sel]  # the shown points' places in the chunk: pick only those
                 disp_xyz.append(np.column_stack([x[sel], y[sel], z[sel]]))
-                disp_rgb.append(_point_colors(chunk, m, sel))
+                disp_rgb.append(_point_colors(chunk, ids))
                 if has_int:
-                    disp_int.append(np.asarray(chunk.intensity, np.float32)[m][sel])
-                disp_cls.append(np.asarray(chunk.classification, np.uint8)[m][sel])
+                    disp_int.append(np.asarray(chunk.intensity)[ids].astype(np.float32))
+                disp_cls.append(np.asarray(cls)[ids].astype(np.uint8))
+                disp_idx.append(start + ids)
             done += len(m)
             if progress:
-                progress(f"Reading points {done:,}/{n_total:,}", 0.8 * done / max(n_total, 1))
+                progress(f"Reading points {done:,}/{n_total:,}", pass_off + pass_frac * done / max(n_total, 1))
 
     if need_all:
         pts = np.vstack(keep_xyz) if keep_xyz else np.empty((0, 3))
@@ -536,7 +755,31 @@ def load_point_cloud(
                 g = zmin
         g = np.where(cnt > 0, g, np.nan)
         z_grid = g.reshape(rows, cols)
-        n_used = int(cnt.sum())
+        n_used = int(cnt.sum(dtype=np.int64))
+    del ssum, zmax, zmin
+
+    # the images and the cleanup's mask first, so their sums are let go before the gaps are filled
+    intensity = None
+    if has_int and cnt.any():
+        with np.errstate(invalid="ignore", divide="ignore"):
+            intensity = np.where(cnt > 0, isum / np.maximum(cnt, 1), np.nan).reshape(rows, cols).astype(np.float32)
+    isum = None
+
+    rgb_grid = None
+    if rgb_real and cmax > 0 and cnt.any():
+        scale = 1 / 256.0 if cmax > 255 else 1.0  # 16-bit colour (LAS spec) or 8-bit stored as-is
+        rgb_grid = np.zeros((rows * cols, 4), np.uint8)
+        has_c = cnt > 0
+        for k in range(3):
+            rgb_grid[has_c, k] = np.clip(csum[k][has_c] / cnt[has_c] * scale, 0, 255).astype(np.uint8)
+        rgb_grid[has_c, 3] = 255
+        rgb_grid = rgb_grid.reshape(rows, cols, 4)
+    csum = None
+
+    removed_mask = None
+    if drop_cnt is not None and drop_cnt.any():
+        removed_mask = ((drop_cnt > 0) & (drop_cnt >= cnt)).reshape(rows, cols)
+    drop_cnt = cnt = None
 
     filled = 0
     filled_mask = None
@@ -551,31 +794,19 @@ def load_point_cloud(
         z_grid, filled = fill_voids(z_grid, where=holes, progress=gap_prog)
         filled_mask = holes & np.isfinite(z_grid)
 
-    intensity = None
-    if has_int and icnt.any():
-        with np.errstate(invalid="ignore", divide="ignore"):
-            intensity = np.where(icnt > 0, isum / np.maximum(icnt, 1), np.nan).reshape(rows, cols).astype(np.float32)
-
-    rgb_grid = None
-    if rgb_real and cmax > 0 and ccnt.any():
-        scale = 1 / 256.0 if cmax > 255 else 1.0  # 16-bit colour (LAS spec) or 8-bit stored as-is
-        rgb_grid = np.zeros((rows * cols, 4), np.uint8)
-        has_c = ccnt > 0
-        for k in range(3):
-            rgb_grid[has_c, k] = np.clip(csum[k][has_c] / ccnt[has_c] * scale, 0, 255).astype(np.uint8)
-        rgb_grid[has_c, 3] = 255
-        rgb_grid = rgb_grid.reshape(rows, cols, 4)
-        del csum
-
     transform = Affine(res, 0, x0, 0, -res, ytop)
     surf = Surface(z_grid, transform, crs, source=path, kind="pointcloud", intensity=intensity,
-                   filled_mask=filled_mask, rgb=rgb_grid)
+                   filled_mask=filled_mask, rgb=rgb_grid, removed_mask=removed_mask)
     surf.display_xyz = np.vstack(disp_xyz) if disp_xyz else None
     surf.display_rgb = np.vstack(disp_rgb) if disp_rgb else None
     surf.display_intensity = np.concatenate(disp_int) if disp_int else None
     surf.display_class = np.concatenate(disp_cls) if disp_cls else None
+    surf.display_index = np.concatenate(disp_idx).astype(np.int64) if disp_idx else None  # file order
+    if tf is not None:
+        surf.file_to_site = _file_to_site_from(tf)  # point edits, the TIN and colorizing read the file
     surf.info = {
         "points_total": n_total,
+        "points_deleted": edits.n_deleted if edits is not None else 0,
         "points_used": n_used,
         "class_counts": dict(sorted(class_counts.items())),
         "excluded_classes": sorted(exclude),
@@ -586,28 +817,164 @@ def load_point_cloud(
         "valid_cells": int(np.isfinite(z_grid).sum()),
         "display_rgb_source": ("rgb" if rgb_real and surf.display_rgb is not None and surf.display_rgb.any()
                                else "intensity" if has_int else "none"),
+        **crs_info,
     }
+    if cst is not None:
+        surf.info["cleanup"] = {
+            "settings": cst.to_dict(), "filtered_points": dropped_filter, "noise_points": dropped_noise,
+            "object_points": dropped_obj,
+            "removed_area": float(removed_mask.sum() * res * res) if removed_mask is not None else 0.0}
     if progress:
         progress("Point cloud gridded", 1.0)
     return surf
 
 
-def _point_colors(chunk, mask, sel) -> np.ndarray:
+def _available_memory() -> Optional[int]:
+    """Bytes of memory free for use now, or None if unknown."""
+    try:
+        if sys.platform.startswith("linux"):
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemAvailable:"):
+                        return int(line.split()[1]) * 1024
+        elif sys.platform == "win32":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+
+            ms = _MS()
+            ms.dwLength = ctypes.sizeof(_MS)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                return int(ms.ullAvailPhys)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+KEEP_POINTS_SHARE = 0.25  # keep the first read of a cleanup load when it takes at most this share of free memory
+
+
+def _fits_in_memory(nbytes: int) -> bool:
+    avail = _available_memory()
+    return avail is not None and nbytes <= KEEP_POINTS_SHARE * avail
+
+
+def _drain(chunks: list):
+    """Yield the kept chunks, letting each go once it has been read."""
+    while chunks:
+        yield chunks.pop(0)
+
+
+def _class_lut(classes):
+    """A lookup table over class values 0..255 (None when a class is outside that range)."""
+    if not classes:
+        return np.zeros(256, bool)
+    if min(classes) < 0 or max(classes) > 255:
+        return None
+    lut = np.zeros(256, bool)
+    lut[list(classes)] = True
+    return lut
+
+
+def _in_classes(cls, classes, lut):
+    """cls in classes, by table lookup for uint8 classes (np.isin otherwise)."""
+    if lut is not None and cls.dtype == np.uint8:
+        return lut[cls]
+    return np.isin(cls, list(classes))
+
+
+def _acc_count(acc, idx):
+    """acc += bincount(idx) over the span of idx only."""
+    if len(idx):
+        lo = int(idx.min())
+        acc[lo:int(idx.max()) + 1] += np.bincount(idx - lo)
+
+
+def _reference_pass(path, cst, exclude, include, res, x0, ytop, hb, chunk_size, n_total, xy_to_m, z_to_m,
+                    progress, zfloor=0.0, edits=None, tf=None, keep=None):
+    """First pass for noise and object removal: coarse cell minima and means of the kept points."""
+    import laspy
+
+    from .cleanup import Voxels, attribute_mask, build_reference
+
+    cs = max(res, 0.5 / xy_to_m)  # about 0.5 m, or the grid cell if coarser
+    cols = int(math.ceil((hb[2] - x0) / cs)) + 1
+    rows = int(math.ceil((ytop - hb[1]) / cs)) + 1
+    vox = Voxels(x0, ytop, cs, zfloor, cst.noise_tol_m / z_to_m, rows, cols) if cst.noise else None
+    zmin = np.full(rows * cols, np.inf)
+    ssum = np.zeros(rows * cols)
+    cnt = np.zeros(rows * cols, dtype=np.int64)
+    done = 0
+    excl_lut = _class_lut(exclude)
+    incl_lut = _class_lut(include) if include is not None else None
+    with laspy.open(path) as reader:
+        for chunk in reader.chunk_iterator(chunk_size):
+            if keep is not None:
+                keep.append(chunk)  # the main pass reads these again instead of the file
+            x = np.asarray(chunk.x, float)
+            y = np.asarray(chunk.y, float)
+            if tf is not None:
+                x, y = (np.asarray(v) for v in tf.transform(x, y))
+            z = np.asarray(chunk.z, float)
+            cls = np.asarray(chunk.classification)
+            if edits is not None:
+                cls = edits.classes(done, cls.astype(int))
+            m = ~_in_classes(cls, exclude, excl_lut) if exclude else np.ones(len(x), bool)
+            if edits is not None:
+                alive = edits.alive(done, len(x))
+                if alive is not None:
+                    m &= alive
+            if include is not None:
+                m &= _in_classes(cls, include, incl_lut)
+            if cst.filters_points:
+                m &= attribute_mask(chunk, cst, z)
+            x, y, z = x[m], y[m], z[m]
+            c = np.clip(((x - x0) / cs).astype(np.int64), 0, cols - 1)
+            r = np.clip(((ytop - y) / cs).astype(np.int64), 0, rows - 1)
+            idx = r * cols + c
+            if len(idx):
+                np.minimum.at(zmin, idx, z)
+                lo = int(idx.min())
+                band = slice(lo, int(idx.max()) + 1)
+                ssum[band] += np.bincount(idx - lo, weights=z)
+                cnt[band] += np.bincount(idx - lo)
+            if vox is not None:
+                vox.add(x, y, z)
+            done += len(m)
+            if progress:
+                progress(f"Finding the ground: {done:,}/{n_total:,} points", 0.35 * done / max(n_total, 1))
+    has = cnt > 0
+    zmin = np.where(has, zmin, np.nan).reshape(rows, cols)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        zmean = np.where(has, ssum / np.maximum(cnt, 1), np.nan).reshape(rows, cols)
+    if progress:
+        progress("Finding objects on the surface", 0.35)
+    if vox is not None:
+        vox.finish()
+    return build_reference(zmin, zmean, Affine(cs, 0, x0, 0, -cs, ytop), cst, xy_to_m, z_to_m, vox)
+
+
+def _point_colors(chunk, ids) -> np.ndarray:
+    """Display colours of the chunk's points at ids."""
     names = set(chunk.point_format.dimension_names)
     if {"red", "green", "blue"} <= names:
-        rgb = np.column_stack([np.asarray(chunk.red), np.asarray(chunk.green), np.asarray(chunk.blue)])[mask][sel]
+        rgb = np.column_stack([np.asarray(chunk.red)[ids], np.asarray(chunk.green)[ids], np.asarray(chunk.blue)[ids]])
         if rgb.max(initial=0) > 255:
             rgb = rgb / 256.0
         if rgb.max(initial=0) > 0:
             return np.clip(rgb, 0, 255).astype(np.uint8)
     if "intensity" in names:
-        it = np.asarray(chunk.intensity, float)[mask][sel]
+        it = np.asarray(chunk.intensity)[ids].astype(float)
         if it.size and it.max() > 0:
             lo, hi = np.percentile(it, [2, 98])
             g = np.clip((it - lo) / max(hi - lo, 1e-9), 0, 1) * 200 + 40
             return np.repeat(g[:, None], 3, axis=1).astype(np.uint8)
-    n = int(sel.sum())
-    return np.full((n, 3), 160, np.uint8)
+    return np.full((len(ids), 3), 160, np.uint8)
 
 
 def hillshade_rgb(z: np.ndarray, transform, colour: bool = False) -> np.ndarray:

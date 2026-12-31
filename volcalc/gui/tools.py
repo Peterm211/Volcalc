@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
 from ..contours import SMOOTHING, ContourSettings
 from ..measure import (area_report, line_report, measure_area, measure_line, points_report, spot,
                        z_to_xy_factor)
+from .info import info_label
 
 MEASURE_KINDS = [("measure_line", "Distance", "Click points along a path; double-click, right-click or Enter to finish"),
                  ("measure_area", "Area", "Click the corners of an area; double-click, right-click or Enter to finish"),
@@ -162,26 +163,29 @@ class ContourDialog(QDialog):
         self.sp_interval.setValue(settings.interval or 0.0)
         self.sp_interval.setToolTip("Vertical spacing between contours. Automatic picks a round value giving about 25 "
                                     "contours over the site's relief.")
-        form.addRow("Interval", self.sp_interval)
+        form.addRow(info_label("Interval", self.sp_interval.toolTip()), self.sp_interval)
         self.sp_index = QSpinBox()
         self.sp_index.setRange(0, 50)
         self.sp_index.setSpecialValueText("None")
         self.sp_index.setValue(settings.index_every)
         self.sp_index.setToolTip("Every Nth contour is an index contour: drawn thicker and labelled")
-        form.addRow("Index contour every", self.sp_index)
+        form.addRow(info_label("Index contour every", self.sp_index.toolTip() + ". For example 5 with a 1 m interval "
+                               "makes every 5 m contour an index contour."), self.sp_index)
         self.sp_base = QDoubleSpinBox()
         self.sp_base.setDecimals(3)
         self.sp_base.setRange(-1e6, 1e6)
         self.sp_base.setValue(settings.base)
         self.sp_base.setToolTip("Contours are at base + k × interval (normally 0)")
-        form.addRow("Base elevation", self.sp_base)
+        form.addRow(info_label("Base elevation", "Contours are drawn at base + k × interval. Normally 0; set it to "
+                               "line contours up with a design or a benchmark elevation (e.g. 0.5 for 100.5, "
+                               "101.5…)."), self.sp_base)
         self.cmb_smooth = QComboBox()
         for k in SMOOTHING:
             self.cmb_smooth.addItem(k.capitalize(), k)
         self.cmb_smooth.setCurrentIndex(max(self.cmb_smooth.findData(settings.smoothing), 0))
         self.cmb_smooth.setToolTip("Smooths the surface before contouring, so LiDAR noise doesn't make jagged lines. "
                                    "Volumes are not affected.")
-        form.addRow("Smoothing", self.cmb_smooth)
+        form.addRow(info_label("Smoothing", self.cmb_smooth.toolTip()), self.cmb_smooth)
         self.chk_labels = QCheckBox("Label index contours")
         self.chk_labels.setChecked(settings.labels)
         form.addRow("", self.chk_labels)

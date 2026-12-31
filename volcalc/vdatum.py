@@ -46,7 +46,7 @@ Z_UNIT_TO_M = {"m": 1.0, "usft": 1200 / 3937, "ft": 0.3048}
 
 # ---------------------------------------------------------------------------- CRS helpers
 def to_crs(spec):
-    """pyproj CRS from a CRS object, EPSG code ("EPSG:6589", "6589") or WKT/PROJ string; None for empty."""
+    """pyproj CRS from a CRS object, EPSG code ("EPSG:6427", "6427") or WKT/PROJ string; None for empty."""
     if spec is None or spec == "":
         return None
     from pyproj import CRS

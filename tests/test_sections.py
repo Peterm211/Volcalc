@@ -102,6 +102,7 @@ def test_cli_profile(tmp_path, capsys):
 
 
 def test_gui_sections(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLCALC_NO_3D", "1")  # the classic 2D map (where the 3D engine is not available)
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QInputDialog
 
@@ -132,7 +133,7 @@ def test_gui_sections(tmp_path, monkeypatch):
     assert "along" in p.readout.text() and len(w.map._section_marker.data) == 1
     # layers panel lists it
     w._refresh_layers()
-    assert any(ly.key == "sections" and len(ly.children) == 1 for ly in w.layers.layers)
+    assert any(ly.key == "sections" and len(ly.children) == 1 for ly in w.layers.layer_list())
     # rename, a second one, delete, undo
     monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **k: ("North–North′", True)))
     w.rename_section(0)

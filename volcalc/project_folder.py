@@ -33,7 +33,7 @@ ProgressFn = Optional[Callable[[str, float], bool]]  # (message, fraction) -> Fa
 @dataclass
 class DataFile:
     """A file the project uses."""
-    kind: str  # "surface" | "ortho" | "logo"
+    kind: str  # "surface" | "ortho" | "model" | "logo"
     path: str  # the file itself
     site: str = ""
     sidecars: list = field(default_factory=list)
@@ -48,7 +48,8 @@ class DataFile:
 
     @property
     def label(self) -> str:
-        return {"surface": "Surface", "ortho": "Orthophoto", "logo": "Report logo"}.get(self.kind, self.kind)
+        return {"surface": "Surface", "ortho": "Orthophoto", "model": "Surface model", "logo": "Report logo"}.get(
+            self.kind, self.kind)
 
 
 def sidecars(path: str) -> list:
@@ -78,6 +79,9 @@ def project_files(sites, report_meta: Optional[dict] = None) -> list:
 
     for st in sites:
         add("surface", getattr(st, "surface_path", None) or getattr(st, "ref_path", None), st.name)
+        add("ortho", getattr(st, "ortho_path", None), st.name)
+        for m in getattr(st, "surface_models", None) or []:
+            add("model", m.path, st.name)
         add("ortho", (getattr(st, "accuracy", None) or {}).get("ortho"), st.name)
     add("logo", (report_meta or {}).get("logo_path"))
     return out

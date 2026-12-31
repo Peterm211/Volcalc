@@ -42,7 +42,7 @@ def fill_scopes(combo, scope: str, n_selected: int, scopes=SCOPES, n_sites: int 
 
 class ExportDialog(QDialog):
     def __init__(self, default_interval: float, z_unit: str, fmt: str = "dxf", contours: bool = True,
-                 scope: str = "all", n_selected: int = 0, parent=None):
+                 scope: str = "all", n_selected: int = 0, parent=None, site_crs=None):
         super().__init__(parent)
         self.setWindowTitle("Export Perimeters & Contours")
         lay = QVBoxLayout(self)
@@ -71,9 +71,13 @@ class ExportDialog(QDialog):
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("color:#666")
         lay.addWidget(self.hint)
+        from .export_crs import ExportCrsBox
+
+        self.crs_box = ExportCrsBox(site_crs, "the perimeters and contours", self)
+        lay.addWidget(self.crs_box)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.button(QDialogButtonBox.Ok).setText("Export…")
-        bb.accepted.connect(self.accept)
+        bb.accepted.connect(self._accept)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self.fmt.currentIndexChanged.connect(self._update)
@@ -86,9 +90,21 @@ class ExportDialog(QDialog):
         kml = key == "kml"
         self.contours.setEnabled(not kml)
         self.interval.setEnabled(not kml and self.contours.isChecked())
+        self.crs_box.setEnabled(not kml)
+        self.crs_box.setToolTip("KML is always latitude / longitude (WGS 84)." if kml else "")
+
+    def _accept(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        try:
+            self.rp = None if self.fmt.currentData() == "kml" else self.crs_box.reprojection()
+        except ValueError as e:
+            QMessageBox.warning(self, "Coordinate system", str(e))
+            return
+        self.accept()
 
     def values(self) -> dict:
         key = self.fmt.currentData()
         return {"format": key, "scope": self.scope.currentData(),
                 "contour_interval": self.interval.value() if self.contours.isChecked() and key != "kml" else None,
-                "contours": self.contours.isChecked()}
+                "contours": self.contours.isChecked(), "reprojection": getattr(self, "rp", None)}

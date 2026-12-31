@@ -151,7 +151,8 @@ def test_gui_symbology_and_3d_checkpoints(rgb_surface, tmp_path):
     w._surface_loaded(s, s.source, {"resolution": 1.0})
     app.processEvents()
     m = w.map
-    assert all(m.cmb_sym.model().item(i).isEnabled() for i in range(m.cmb_sym.count()))
+    assert all(m.cmb_sym.model().item(i).isEnabled() == (m.cmb_sym.itemData(i) != "ortho")
+               for i in range(m.cmb_sym.count()))  # no orthophoto for this site
     b = s.bounds
     m.set_view_range((b[0] + 10, b[0] + 40), (b[1] + 10, b[1] + 40))
     xl0 = m.view_range()[0]

@@ -133,11 +133,12 @@ def test_gui_save_as_project_folder_and_move(tmp_path, monkeypatch):
     _wait_loaded(app, w2)
     assert w2.surface_path == str(moved / "data" / "synthetic_dem.tif")
     assert w2.items[0].result.net == pytest.approx(net)
-    # New Project: "Not now" keeps the old behaviour, "Create" makes and saves a project folder
+    # New Project: blank either way; "Create" also makes and saves a project folder
     monkeypatch.setattr(ProjectDialog, "exec", lambda self: ProjectDialog.LATER)
     w2.dirty = False
     w2.new_project()
-    assert w2.project_path is None and w2.surface is not None and not w2.items
+    assert w2.project_path is None and w2.surface is None and not w2.items  # blank: nothing carried over
+    assert len(w2.sites) == 1 and w2.sites[0].surface_path is None
 
     def create(self):
         self.ed_name.setText("Fresh")
@@ -147,7 +148,7 @@ def test_gui_save_as_project_folder_and_move(tmp_path, monkeypatch):
     w2.dirty = False
     w2.new_project()
     assert w2.project_path == str(tmp_path / "new" / "Fresh" / "Fresh.vcproj")
-    assert (tmp_path / "new" / "Fresh" / "data" / "synthetic_dem.tif").exists()
+    assert (tmp_path / "new" / "Fresh" / "Fresh.vcproj").exists() and w2.surface is None  # blank, saved
     monkeypatch.setattr(ProjectDialog, "exec", lambda self: QDialog.Rejected)
     w2.new_project()  # cancelled: nothing changes
     assert w2.project_path == str(tmp_path / "new" / "Fresh" / "Fresh.vcproj")

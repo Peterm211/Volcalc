@@ -10,7 +10,7 @@ import shapely
 from affine import Affine
 from shapely.geometry import Polygon
 
-from .base import BASE_LABELS, BaseMethod, BaseSurface, build_base, densify_ring, ring_coords
+from .base import BASE_LABELS, BaseMethod, BaseSurface, build_base, densify_ring, outer_rings
 from .surface import Surface, fill_voids
 from .units import DEFAULT_VOLUME_UNITS, VOLUME_UNITS, Units, units_from_crs
 
@@ -30,6 +30,9 @@ class VolumeSettings:
     material: str = ""  # stockpiled material (for the report)
     density: Optional[float] = None  # bulk density, t/m³ (tonnage = net volume x density)
     z_unit: Optional[str] = None  # override vertical unit: 'm', 'ft', 'usft'
+    base_surface: Optional[str] = None  # BaseMethod.SURFACE: the name of the site's surface model to measure down to
+    method: str = "grid"  # "grid": the gridded surface; "tin": a TIN of the point cloud's points (volcalc.tin)
+    tin_max_points: int = 2_000_000  # TIN: above this many points around the outline, an even sample
 
     def __post_init__(self):
         self.base = BaseMethod(self.base)
@@ -65,6 +68,10 @@ class VolumeResult:
     density: Optional[float] = None  # t/m³
     tonnage: Optional[float] = None  # metric tonnes of the net volume (None without a density)
     uncertainty: Optional[dict] = None  # see set_uncertainty()
+    removed_pct: float = 0.0  # share of the polygon where the surface cleanup removed objects or noise
+    method: str = "grid"  # what cut / fill / net come from: "grid" or "tin"
+    tin: Optional[dict] = None  # TIN details (tin.TinResult.to_dict) when method == "tin"
+    grid_check: Optional[dict] = None  # with TIN: the grid's cut / fill / net, as a cross-check
     # rasters (not serialised)
     dz: Optional[np.ndarray] = field(default=None, repr=False)
     terrain: Optional[np.ndarray] = field(default=None, repr=False)
@@ -159,17 +166,90 @@ class VolumeResult:
 
 def coverage_fraction(poly: Polygon, surf: Surface) -> np.ndarray:
     """Exact fraction of each cell covered by the polygon (0..1)."""
+    rows, cols = surf.shape
+    try:
+        from rasterio.features import rasterize
+    except ImportError:  # pragma: no cover - rasterio is a dependency; the slow way without it
+        return _coverage_fraction_shapely(poly, surf)
+    lines = [ln for ln in shapely.get_parts(shapely.boundary(poly)) if not ln.is_empty]
+    # cells the outline passes through (measured exactly below); every other cell is wholly inside or outside,
+    # so its centre decides (rasterizing the polygon burns the cells whose centre is inside)
+    edge = rasterize(lines, out_shape=(rows, cols), transform=surf.transform, all_touched=True, fill=0,
+                     default_value=1, dtype="uint8").astype(bool)
+    frac = rasterize([poly], out_shape=(rows, cols), transform=surf.transform, all_touched=False, fill=0,
+                     default_value=1, dtype="uint8").astype(float)
+    r, c = np.nonzero(edge)
+    if len(r):
+        x0 = surf.transform.c + c * surf.dx
+        y1 = surf.transform.f - r * surf.dy
+        frac[r, c] = _cell_areas(poly, x0, x0 + surf.dx, y1 - surf.dy, y1) / surf.cell_area
+    return np.clip(frac, 0.0, 1.0)
+
+
+def _oriented_edges(geom):
+    """Every edge of the polygon(s), exteriors counter-clockwise and holes clockwise: (A, B) (N, 2) each."""
+    from shapely.geometry.polygon import orient
+
+    a, b = [], []
+    for p in shapely.get_parts(geom):
+        if p.geom_type != "Polygon" or p.is_empty:
+            continue
+        p = orient(p, 1.0)
+        for ring in (p.exterior, *p.interiors):
+            c = np.asarray(ring.coords, float)[:, :2]
+            a.append(c[:-1])
+            b.append(c[1:])
+    if not a:
+        return np.zeros((0, 2)), np.zeros((0, 2))
+    return np.vstack(a), np.vstack(b)
+
+
+def _left_area(X, y0, y1, ax, ay, bx, by):
+    """Area of the polygon inside the strip y0 <= y <= y1 and left of x = X, for each row of X, y0, y1 (M, 1),
+    from its oriented edges (1, N): by Green's theorem, the sum over the edges' parts in that region of
+    ∫ (x - X) dy (the strip's sides and the line x = X add nothing)."""
+    dy = by - ay
+    flat = dy == 0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ta = (y0 - ay) / dy
+        tb = (y1 - ay) / dy
+    tlo = np.where(flat, 0.0, np.clip(np.minimum(ta, tb), 0.0, 1.0))
+    thi = np.where(flat, 0.0, np.clip(np.maximum(ta, tb), 0.0, 1.0))
+    a0 = ax + tlo * (bx - ax) - X  # x - X at both ends of the edge's part in the strip
+    a1 = ax + thi * (bx - ax) - X
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mean_neg = np.where((a0 <= 0) & (a1 <= 0), 0.5 * (a0 + a1),
+                            np.where(a0 < 0, -a0 * a0 / (2 * (a1 - a0)),
+                                     np.where(a1 < 0, -a1 * a1 / (2 * (a0 - a1)), 0.0)))
+    return (mean_neg * ((thi - tlo) * dy)).sum(axis=1)
+
+
+def _cell_areas(poly, x0, x1, y0, y1, block: int = 1_000_000) -> np.ndarray:
+    """Exact area of the polygon inside each axis-aligned cell [x0, x1] x [y0, y1] (1-D arrays): the area left
+    of x1 less the area left of x0, within the cell's row. Same figures as intersecting each cell's box with
+    the polygon (to ~1e-9 of a cell), several times faster."""
+    A, B = _oriented_edges(poly)
+    if not len(A):
+        return np.zeros(len(x0))
+    o = A.min(axis=0)  # local coordinates: no precision lost to large map coordinates
+    A, B = A - o, B - o
+    x0, x1, y0, y1 = x0 - o[0], x1 - o[0], y0 - o[1], y1 - o[1]
+    ax, ay, bx, by = A[None, :, 0], A[None, :, 1], B[None, :, 0], B[None, :, 1]
+    out = np.empty(len(x0))
+    step = max(1, block // len(A))
+    for s in range(0, len(x0), step):
+        sl = slice(s, s + step)
+        lo, hi = y0[sl, None], y1[sl, None]
+        out[sl] = _left_area(x1[sl, None], lo, hi, ax, ay, bx, by) - _left_area(x0[sl, None], lo, hi, ax, ay, bx, by)
+    return out
+
+
+def _coverage_fraction_shapely(poly: Polygon, surf: Surface) -> np.ndarray:
     X, Y = surf.centers()
     shapely.prepare(poly)
     frac = shapely.contains_xy(poly, X, Y).astype(float)
-    try:
-        from rasterio.features import rasterize
-
-        edge = rasterize([poly.exterior] + list(poly.interiors), out_shape=surf.shape,
-                         transform=surf.transform, all_touched=True, fill=0, default_value=1).astype(bool)
-    except Exception:  # noqa: BLE001 - rasterio not available
-        d = shapely.distance(poly.boundary, shapely.points(X, Y))
-        edge = d <= 0.5 * math.hypot(surf.dx, surf.dy) + 1e-9
+    d = shapely.distance(poly.boundary, shapely.points(X, Y))
+    edge = d <= 0.5 * math.hypot(surf.dx, surf.dy) + 1e-9
     if edge.any():
         hx, hy = surf.dx / 2, surf.dy / 2
         xe, ye = X[edge], Y[edge]
@@ -178,35 +258,61 @@ def coverage_fraction(poly: Polygon, surf: Surface) -> np.ndarray:
     return np.clip(frac, 0.0, 1.0)
 
 
-def perimeter_samples(poly: Polygon, surf: Surface, settings: VolumeSettings) -> np.ndarray:
-    """(N, 3) perimeter points with Z used to build the base surface."""
-    coords = ring_coords(poly)
-    xy = coords[:, :2]
-    if settings.perimeter_sampling == "densified":
-        spacing = settings.densify_spacing or 4 * max(surf.dx, surf.dy)
-        pts = densify_ring(xy, spacing)
-        z = surf.sample(pts[:, 0], pts[:, 1], radius=settings.vertex_z_radius)
-        return np.column_stack([pts, z])
-    if settings.vertex_z_source == "polygon" and coords.shape[1] == 3 and np.all(np.isfinite(coords[:, 2])):
-        return coords[:, :3].copy()
-    z = surf.sample(xy[:, 0], xy[:, 1], radius=settings.vertex_z_radius)
-    return np.column_stack([xy, z])
+def perimeter_samples(poly, surf: Surface, settings: VolumeSettings) -> list:
+    """The perimeter points with Z the base is built from, one (N, 3) array per part of the outline (its outer
+    edge: holes are left out of the volume but don't shape the base)."""
+    out = []
+    for r in outer_rings(poly):
+        if settings.perimeter_sampling == "densified":
+            spacing = settings.densify_spacing or 4 * max(surf.dx, surf.dy)
+            pts = densify_ring(r[:, :2], spacing)
+            out.append(np.column_stack([pts, surf.sample(pts[:, 0], pts[:, 1], radius=settings.vertex_z_radius)]))
+        elif settings.vertex_z_source == "polygon" and r.shape[1] == 3 and np.all(np.isfinite(r[:, 2])):
+            out.append(r[:, :3].copy())
+        else:
+            out.append(np.column_stack([r[:, :2], surf.sample(r[:, 0], r[:, 1], radius=settings.vertex_z_radius)]))
+    return out
+
+
+def hole_counts(poly) -> list:
+    """The number of holes of each part of a polygon or multipolygon (build_base's `parts`)."""
+    return [len(p.interiors) for p in shapely.get_parts(poly) if p.geom_type == "Polygon" and not p.is_empty]
+
+
+def measured_geometry(polygon):
+    """The outline as measured, and the warning about how it was repaired (None if it was valid). A
+    self-crossing outline keeps every part (a figure-eight is measured as its two loops)."""
+    if polygon.is_valid and polygon.geom_type in ("Polygon", "MultiPolygon"):
+        return polygon, None
+    fixed = shapely.make_valid(polygon)
+    parts = [g for g in shapely.get_parts(fixed) if g.geom_type == "Polygon" and g.area > 0]
+    if not parts:
+        return polygon, None
+    geom = parts[0] if len(parts) == 1 else shapely.MultiPolygon(parts)
+    if polygon.is_valid:
+        return geom, None
+    note = ("The outline crosses itself; it was split where it crosses and all "
+            f"{len(parts)} parts were measured ({geom.area:,.2f} in all)." if len(parts) > 1 else
+            "The outline was self-intersecting and has been repaired.")
+    return geom, note
 
 
 def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[VolumeSettings] = None,
                    name: str = "Volume", site_sigma_z: Optional[float] = None,
-                   sigma_source: str = "accuracy assessment") -> VolumeResult:
+                   sigma_source: str = "accuracy assessment", base_model: Optional[Surface] = None) -> VolumeResult:
     """Volume of `polygon` over `surface`. Uncertainty uses settings.sigma_z, else site_sigma_z (e.g. the
-    site's RMSEV from the accuracy assessment); tonnage uses settings.density."""
+    site's RMSEV from the accuracy assessment); tonnage uses settings.density. base_model: the surface to measure
+    down to with BaseMethod.SURFACE (already in `surface`'s coordinate system and units: models.match_surface)."""
     settings = settings or VolumeSettings()
     warnings: list[str] = []
-    if not polygon.is_valid:
-        polygon = shapely.make_valid(polygon)
-        if polygon.geom_type != "Polygon":
-            polygon = max(shapely.get_parts(polygon), key=lambda g: g.area)
-        warnings.append("Polygon was self-intersecting and has been repaired.")
+    polygon, note = measured_geometry(polygon)
+    if note:
+        warnings.append(note)
     if polygon.area <= 0:
         raise ValueError("Polygon has zero area.")
+    if surface.crs is not None and getattr(surface.crs, "is_geographic", False):
+        warnings.append("The surface is in latitude / longitude: areas and volumes would be in degrees. Open it "
+                        "again in VolCalc to have it reprojected to a projected coordinate system.")
 
     win = surface.crop(polygon.bounds, pad_cells=3)
     frac = coverage_fraction(polygon, win)
@@ -227,6 +333,10 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
             frac = np.where(still, 0.0, frac)
             inside = frac > 0
     void_pct = 100 * void_area / polygon.area
+    outside = max(float(polygon.area) - float(frac.sum() * win.cell_area), 0.0)
+    if outside > 0.005 * polygon.area and outside > win.cell_area:
+        warnings.append(f"{100 * outside / polygon.area:.1f}% of the outline ({outside:,.1f} of {polygon.area:,.1f}) "
+                        "is outside the surface and isn't measured.")
     excl_geom = getattr(surface, "exclusion_geom", None)
     excluded_area = float(polygon.intersection(excl_geom).area) if excl_geom is not None else 0.0
     if excluded_area > 0.25 * polygon.area:
@@ -234,15 +344,40 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
                         "surface was interpolated.")
     if void_pct > 10:
         warnings.append(f"{void_pct:.1f}% of the polygon had no data and was interpolated.")
+    removed_pct = 0.0
+    if win.removed_mask is not None:
+        removed_pct = 100 * float(frac[win.removed_mask & inside].sum() * win.cell_area) / polygon.area
+        if removed_pct >= 1.0:
+            warnings.append(f"{removed_pct:.1f}% of the polygon had objects or noise removed by the surface cleanup "
+                            "and was interpolated: check the Removed layer on the map.")
 
     # base surface
-    ring = perimeter_samples(polygon, win, settings)
+    rings = perimeter_samples(polygon, win, settings)
+    ring = np.vstack(rings)
     if not np.all(np.isfinite(ring[:, 2])):
         raise ValueError("Could not sample elevation at every perimeter vertex (polygon outside data?).")
-    base = build_base(settings.base, ring, settings.custom_z)
-    X, Y = win.centers()
+    base = build_base(settings.base, rings if len(rings) > 1 else ring, settings.custom_z, grid=base_model,
+                      parts=[0] * len(rings))
+    n_holes = sum(hole_counts(polygon))
+    if n_holes:
+        warnings.append(f"The outline has {n_holes} hole{'s' if n_holes != 1 else ''}: "
+                        f"{'their' if n_holes != 1 else 'its'} area is left out of the volume, and the base follows "
+                        "the outer outline.")
     base_grid = np.full(terrain.shape, np.nan)
-    base_grid[inside] = base.evaluate(X[inside], Y[inside])
+    base_grid[inside] = base.evaluate_cells(win.transform, terrain.shape, inside)
+    if base.grid is not None:  # a surface model: it may not cover the whole polygon
+        gap = inside & ~np.isfinite(base_grid)
+        if gap.any():
+            gap_pct = 100 * float(frac[gap].sum()) / max(float(frac[inside].sum()), 1e-12)
+            warnings.append(f"The base surface model has no data under {gap_pct:.1f}% of the polygon; that part "
+                            "is left out of the volume.")
+            frac = np.where(gap, 0.0, frac)
+            inside = frac > 0
+            if not inside.any():
+                raise ValueError("The base surface model doesn't cover the polygon.")
+        bz = base_grid[inside]
+        base.stats.update(perimeter_z_min=float(bz.min()), perimeter_z_mean=float(np.average(bz, weights=frac[inside])),
+                          perimeter_z_max=float(bz.max()), surface_model=settings.base_surface or "")
 
     dz = np.full(terrain.shape, np.nan)
     dz[inside] = terrain[inside] - base_grid[inside]
@@ -252,8 +387,7 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
     integrated_area = float(w[inside].sum())
 
     # perimeter misfit: how well the base matches the terrain along the toe
-    coords = ring_coords(polygon)[:, :2]
-    chk = densify_ring(coords, max(win.dx, win.dy))
+    chk = np.vstack([densify_ring(r[:, :2], max(win.dx, win.dy)) for r in outer_rings(polygon)])
     tz = win.sample(chk[:, 0], chk[:, 1])
     bz = base.evaluate(chk[:, 0], chk[:, 1])
     mis = tz - bz
@@ -273,7 +407,8 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
     r = VolumeResult(
         name=name,
         base_method=base.method.value,
-        base_label=BASE_LABELS[base.method],
+        base_label=BASE_LABELS[base.method] + (f" ({settings.base_surface})" if base.grid is not None and
+                                               settings.base_surface else ""),
         cut=cut,
         fill=fill,
         net=cut - fill,
@@ -282,7 +417,7 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
         cell_size=float(win.dx),
         cells=int(inside.sum()),
         void_area=void_area,
-        void_pct=float(void_pct),
+        void_pct=float(void_pct), removed_pct=float(removed_pct),
         excluded_area=excluded_area,
         perimeter_misfit_mean=mis_mean,
         perimeter_misfit_rmse=mis_rmse,
@@ -302,6 +437,7 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
         transform=win.transform,
         base_surface=base,
     )
+    r.geometry = polygon  # the outline as measured (repaired, all its parts): the TIN uses the same
     if settings.sigma_z:
         r.set_uncertainty(settings.sigma_z, "volume settings")
     elif site_sigma_z:
@@ -310,9 +446,38 @@ def compute_volume(surface: Surface, polygon: Polygon, settings: Optional[Volume
     return r
 
 
-def write_dz_geotiff(result: VolumeResult, path: str, crs=None):
-    """Write the cut/fill (terrain - base) raster; positive = cut, negative = fill."""
+def apply_tin(r: VolumeResult, t) -> VolumeResult:
+    """Make the TIN's cut / fill / net the volume's figures (tonnage and uncertainty follow); the grid's are kept
+    in r.grid_check. The cut / fill rasters (dz) stay the grid's: they are for display."""
+    r.grid_check = {"cut": r.cut, "fill": r.fill, "net": r.net, "cut_conv": r.cut_conv, "fill_conv": r.fill_conv,
+                    "net_conv": r.net_conv}
+    r.method, r.tin = "tin", t.to_dict()
+    r.cut, r.fill, r.net = t.cut, t.fill, t.net
+    r.cut_conv, r.fill_conv, r.net_conv = _conversions(r, t.cut), _conversions(r, t.fill), _conversions(r, t.net)
+    r.warnings = list(r.warnings) + list(t.warnings)
+    if r.uncertainty:
+        r.uncertainty["pct"] = 100.0 * r.uncertainty["total"] / abs(r.net) if r.net else None
+    r.set_density(r.density, r.material)
+    return r
+
+
+def _conversions(r: VolumeResult, v: float) -> dict:
+    """v (native units³) in every volume unit, as Units.conversions."""
+    m3 = r.to_m3(v)
+    return {k: m3 / VOLUME_UNITS[k][2] for k in VOLUME_UNITS}
+
+
+def write_dz_geotiff(result: VolumeResult, path: str, crs=None, rp=None):
+    """Write the cut/fill (terrain - base) raster; positive = cut, negative = fill. rp: reproject.Reprojection to
+    write it in another coordinate system."""
     import rasterio
+
+    if rp is not None:
+        from .reproject import write_elevation_geotiff
+
+        write_elevation_geotiff(path, result.dz, result.transform, crs, rp,
+                                description="terrain minus base (positive = cut)", z_values=False)
+        return
 
     rows, cols = result.dz.shape
     profile = dict(driver="GTiff", height=rows, width=cols, count=1, dtype="float32",
