@@ -80,13 +80,35 @@ def _smooth(z: np.ndarray, sigma: float) -> np.ndarray:
     return np.where(valid, out, np.nan)
 
 
-def contour_grid(surface, max_cells: int = MAX_CONTOUR_CELLS):
-    """(z, transform) used for contouring: the surface averaged down to at most max_cells (block means)."""
+def contour_grid(surface, max_cells: int = MAX_CONTOUR_CELLS, clip_bounds=None, pad_cells: int = 3):
+    """(z, transform) used for contouring: the surface averaged down to at most max_cells (block means).
+    clip_bounds: only the blocks around these bounds (as cropping the whole averaged grid with Surface.crop and
+    pad_cells, without averaging the rest of the surface)."""
     from affine import Affine
 
     z = surface.z
     rows, cols = z.shape
     step = max(1, int(math.ceil(math.sqrt(rows * cols / max_cells))))
+    if clip_bounds is not None:
+        from .surface import Surface
+
+        if step == 1:
+            sub = surface.crop(clip_bounds, pad_cells=pad_cells)
+            return sub.z, sub.transform
+        # the averaged grid's cells around the bounds (Surface.crop's rule), then those blocks alone
+        br, bc = rows // step, cols // step
+        tr = surface.transform @ Affine.scale(step)
+        shape_only = Surface(np.broadcast_to(np.float32(0), (br, bc)), tr, surface.crs)
+        win = shape_only.crop(clip_bounds, pad_cells=pad_cells)
+        c0 = int(round((win.transform.c - tr.c) / tr.a))
+        r0 = int(round((win.transform.f - tr.f) / tr.e))
+        h, w = win.z.shape
+        blk = z[r0 * step:(r0 + h) * step, c0 * step:(c0 + w) * step].reshape(h, step, w, step)
+        with np.errstate(invalid="ignore"):
+            cnt = np.isfinite(blk).sum(axis=(1, 3))
+            s = np.nansum(blk, axis=(1, 3))
+            zz = np.where(cnt > 0, s / np.maximum(cnt, 1), np.nan)
+        return zz, win.transform
     if step == 1:
         return z, surface.transform
     r, c = rows // step * step, cols // step * step
@@ -105,12 +127,8 @@ def generate(surface, settings: Optional[ContourSettings] = None, clip=None,
     import contourpy
 
     st = settings or ContourSettings()
-    z, tr = contour_grid(surface, max_cells)
-    if clip is not None:  # only the part of the grid that matters
-        from .surface import Surface
-
-        sub = Surface(z, tr, surface.crs).crop(clip.bounds, pad_cells=3)
-        z, tr = sub.z, sub.transform
+    # with a clip, only the part of the grid that matters (averaged there alone)
+    z, tr = contour_grid(surface, max_cells, clip_bounds=clip.bounds if clip is not None else None)
     interval = float(st.interval) if st.interval and st.interval > 0 else auto_interval(z)
     zs = _smooth(z, SMOOTHING[st.smoothing])
     fin = np.isfinite(zs)
@@ -190,11 +208,30 @@ FORMATS = {"dxf": ("DXF (CAD)", ".dxf"), "gpkg": ("GeoPackage", ".gpkg"), "shp":
            "geojson": ("GeoJSON", ".geojson")}
 
 
+def reprojected_lines(lines, rp) -> list:
+    """Contour lines in an export's coordinate system (reproject.Reprojection): x / y reprojected; with another
+    vertical datum each line's elevation is converted (at its vertices' mean)."""
+    from dataclasses import replace
+
+    if rp is None:
+        return list(lines)
+    out = []
+    for ln in lines:
+        if rp.changes_z:
+            c = rp.coords(np.column_stack([ln.xy, np.full(len(ln.xy), float(ln.level))]))
+            out.append(replace(ln, xy=c[:, :2], level=round(float(np.mean(c[:, 2])), 6)))
+        else:
+            out.append(replace(ln, xy=rp.coords(ln.xy)))
+    return out
+
+
 def export_contours(path: str, lines, interval: float, crs=None, fmt: Optional[str] = None,
-                    labels: bool = True, z_unit: str = "") -> dict:
+                    labels: bool = True, z_unit: str = "", rp=None) -> dict:
     """Write contour lines. DXF: 2D polylines at their elevation on layers C-TOPO-MINR / C-TOPO-MAJR (US National
     CAD Standard names), with elevation labels on the index contours. GIS formats: one LineString per contour with
-    'elev' and 'type' fields."""
+    'elev' and 'type' fields. rp: reproject.Reprojection to write them in another coordinate system."""
+    if rp is not None:
+        lines, crs = reprojected_lines(lines, rp), rp.dst
     fmt = fmt or os.path.splitext(path)[1].lower().lstrip(".")
     if fmt == "json":
         fmt = "geojson"

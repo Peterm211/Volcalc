@@ -101,8 +101,9 @@ def test_gui_style_controls_and_project(data, tmp_path):
     p.cmb_palette.setCurrentIndex(p.cmb_palette.findData("cividis"))
     p.spin_size.setValue(6)
     assert p.plotter.actors["context"].GetProperty().GetPointSize() == 6  # changed in place
-    p.cmb_surface.setCurrentIndex(p.cmb_surface.findData("hillshade"))
-    assert "surface_layer" in p.plotter.actors
+    assert any(k.startswith("image_") for k in p.plotter.actors)  # the surface, drawn with the 2D symbology
+    p.set_points_visible(False)
+    assert not p.plotter.actors["context"].GetVisibility()  # the Point cloud layer's tick: no rebuild
     w.act_colour.setChecked(True)
     w._redraw_surface()
     assert p.style()["hillshade_colour"] is True  # follows the 2D map's colour hillshade

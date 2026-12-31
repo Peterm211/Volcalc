@@ -262,27 +262,26 @@ def test_missing_surface_and_v1_project(data, app, tmp_path, monkeypatch):
     close(w)
 
 
-def test_open_surface_asks_new_site_or_replace(data, app, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog
+def test_opening_a_file_adds_it_to_the_site(data, app, monkeypatch):
+    """Opening a file while a site has data adds it to the site (as a point cloud editor loads another model);
+    a new site and replacing the ★ surface are their own commands."""
+    from PySide6.QtWidgets import QFileDialog, QInputDialog
 
     w = window(app)
     w.open_project(str(data / "two.vcproj"))
     wait(w, app)
     monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (str(data / "yard_b.tif"), "")))
-    answer = {"v": "new"}
-    monkeypatch.setattr(w, "_ask_new_or_replace", lambda path: answer["v"])
-    w.open_surface()  # File ▸ Open Point Cloud / DEM… while North yard has a surface
+    w.open_surface()  # File ▸ Open while North yard has a surface
     wait(w, app)
-    assert [s.name for s in w.sites] == ["North yard", "South yard", "yard_b"] and w.active == 2
+    assert len(w.sites) == 2 and w.active == 0 and len(w.items) == 3
+    assert [m.name for m in w.sites[0].surface_models] == ["yard_b"]
+    assert not w.sites[0].surface_path.endswith("yard_b.tif")
+    w.open_surface(target="replace")  # Replace the ★ Surface…: a new survey, the volumes recomputed on it
+    wait(w, app)
+    assert len(w.sites) == 2 and len(w.items) == 3 and w.sites[0].surface_path.endswith("yard_b.tif")
+    monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *a, **k: ("Pit", True)))
+    w.new_site()  # + ▸ New Site…: asks for its first data
+    wait(w, app)
+    assert [s.name for s in w.sites] == ["North yard", "South yard", "Pit"] and w.active == 2
     assert w.items == [] and w.surface.source.endswith("yard_b.tif")
-    w.switch_site(0)
-    wait(w, app)
-    answer["v"] = "replace"  # a new survey of North yard: its volumes are recomputed on the new surface
-    w.open_surface()
-    wait(w, app)
-    assert len(w.sites) == 3 and w.active == 0 and len(w.items) == 3
-    assert w.sites[0].surface_path.endswith("yard_b.tif")
-    answer["v"] = None  # cancel
-    w.open_surface()
-    assert len(w.sites) == 3
     close(w)

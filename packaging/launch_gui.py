@@ -8,6 +8,14 @@ if __name__ == "__main__":
         try:
             import volcalc.gui.app  # noqa: F401
             import volcalc.gui.map_view  # noqa: F401
+            import volcalc.cleanup  # noqa: F401
+            import volcalc.gui.cleanup_dialog  # noqa: F401
+            import volcalc.gui.pcedit_dialog  # noqa: F401
+            import volcalc.pcedit  # noqa: F401
+            import volcalc.gui.viewer  # noqa: F401
+            import volcalc.gui.flow  # noqa: F401
+            import volcalc.models  # noqa: F401
+            import volcalc.ortho  # noqa: F401
         except Exception:  # noqa: BLE001
             import traceback
 

@@ -26,6 +26,7 @@ from ..accuracy import (COVER_OPEN, COVER_VEGETATED, ORDERS, ROLE_AUTO, ROLE_CHE
                         CheckPoint,
                         auto_mark, default_target_size, find_target, make_points, read_points, residuals, statement,
                         statistics, summary_lines, window, write_csv)
+from .info import InfoIcon, info_label, with_info
 
 Z_UNITS = [("same", "Same as the surface", None), ("m", "Metres", 1.0), ("usft", "US survey feet", 1200 / 3937),
            ("ft", "International feet", 0.3048)]
@@ -95,21 +96,36 @@ class PointImportDialog(QDialog):
         self.order = QComboBox()
         for k, v in ORDERS.items():
             self.order.addItem(v, k)
-        form.addRow("Column order", self.order)
+        form.addRow(info_label("Column order", "The order of the columns in the file. Surveyors' files are often "
+                               "point, northing, easting, elevation, description (PNEZD); the preview below shows "
+                               "how the first rows are read."), self.order)
         self.role = QComboBox()
         for k, v in ROLE_CHOICES:
             self.role.addItem(v, k)
-        form.addRow("Points are", self.role)
+        form.addRow(info_label("Points are", "Checkpoints are independent of the processing: they are counted in "
+                               "the accuracy statistics (RMSE, σz).\n\nControl points (GCPs) were used to "
+                               "process or adjust the data, so they would make it look better than it is: they "
+                               "are listed but not counted.\n\nAuto marks points whose description contains GCP, "
+                               "CONTROL or CTRL as control and the rest as checkpoints."), self.role)
         lay.addLayout(form)
 
         g1 = QGroupBox("Coordinate system of the points")
         f1 = QFormLayout(g1)
         self.crs = QLineEdit(st.points_crs)
-        self.crs.setPlaceholderText("Same as the surface — or an EPSG code, e.g. 6589, or 6318 for NAD83(2011) lat/long")
+        self.crs.setPlaceholderText("Same as the surface — or an EPSG code, e.g. 6427, or 6318 for NAD83(2011) lat/long")
         self.crs.setToolTip("Horizontal coordinate system of the points if it differs from the surface's: an EPSG "
                             "code, or WKT. Latitude/longitude files: a geographic system such as 6318 (NAD83(2011)) "
                             "or 4326 (WGS 84).")
-        f1.addRow("Horizontal", self.crs)
+        hrow = QHBoxLayout()
+        hrow.addWidget(self.crs, 1)
+        b_crs = QPushButton("Define…")
+        b_crs.setToolTip("Search for the points' coordinate system, or copy it from another file")
+        b_crs.clicked.connect(self._define_points_crs)
+        hrow.addWidget(b_crs)
+        f1.addRow(info_label("Horizontal", "The points' horizontal coordinate system, if it isn't the surface's: an "
+                             "EPSG code (e.g. 6427) or WKT. For latitude/longitude files use a geographic system "
+                             "such as 6318 (NAD83(2011)) or 4326 (WGS 84). The points are reprojected onto the "
+                             "surface."), hrow)
         self.crs_name = QLabel("")
         self.crs_name.setStyleSheet("color:#666")
         f1.addRow("", self.crs_name)
@@ -117,7 +133,10 @@ class PointImportDialog(QDialog):
                                     "or type an EPSG code of a vertical datum")
         self.vcrs.setToolTip("Vertical datum of the points' elevations. Ellipsoidal heights are what GNSS "
                              "receivers measure before a geoid model is applied.")
-        f1.addRow("Vertical", self.vcrs)
+        f1.addRow(info_label("Vertical", "The vertical datum of the points' elevations.\n\nGNSS receivers measure "
+                             "ellipsoidal heights; orthometric heights (e.g. NAVD88) have a geoid model applied. "
+                             "If the points and the surface are on different datums, the points are converted "
+                             "(see Vertical datum change)."), self.vcrs)
         self.zunit = QComboBox()
         for k, label, _f in Z_UNITS:
             self.zunit.addItem(label, k)
@@ -152,7 +171,9 @@ class PointImportDialog(QDialog):
                            "installed is chosen automatically.")
         self.op.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.op.setMinimumContentsLength(40)
-        f3.addRow("Transformation", self.op)
+        f3.addRow(info_label("Transformation", "How PROJ converts the points' elevations to the surface's datum. "
+                             "The most accurate transformation whose geoid model is installed is chosen "
+                             "automatically; download the model if the best one is missing."), self.op)
         gb = QHBoxLayout()
         self.grid_msg = QLabel("")
         self.grid_msg.setWordWrap(True)
@@ -177,7 +198,9 @@ class PointImportDialog(QDialog):
         self.zoff.setSuffix(f" {zname}")
         self.zoff.setToolTip("Added to every imported elevation after conversion, e.g. a known local offset. "
                              "Normally 0.")
-        f4.addRow("Extra vertical offset", self.zoff)
+        f4.addRow(info_label("Extra vertical offset", "Added to every imported elevation after the datum "
+                             "conversion, e.g. a known local offset between two benchmarks. Normally 0."),
+                  self.zoff)
         lay.addLayout(f4)
 
         self.preview = QLabel("Choose a file (CSV or TXT: point, northing, easting, elevation, description).")
@@ -202,6 +225,19 @@ class PointImportDialog(QDialog):
         lay.addWidget(bb)
         self.resize(720, 560)
         self._update_plan()
+
+    def _define_points_crs(self):
+        from .. import crs as C
+        from .crs_dialog import define_crs
+
+        try:
+            cur = C.parse(self.crs.text()) if self.crs.text().strip() else None
+        except ValueError:
+            cur = None
+        ok, new = define_crs(self, "survey points", cur, None, None, vertical=False, what="the survey points")
+        if ok:
+            self.crs.setText(C.to_text(new) if new is not None else "")
+            self._parse()
 
     def _browse(self, start):
         p, _ = QFileDialog.getOpenFileName(self, "Surveyed points", start, "Point files (*.csv *.txt *.xyz *.pnt);;"
@@ -451,22 +487,29 @@ class AccuracySettingsDialog(QDialog):
         g1 = QGroupBox("Checkpoint survey accuracy (RMSE)")
         f1 = QFormLayout(g1)
         self.sh, self.sv = spin(settings.survey_rmse_h), spin(settings.survey_rmse_v)
-        f1.addRow("Horizontal", self.sh)
-        f1.addRow("Vertical", self.sv)
+        survey_tip = ("How accurate the checkpoints themselves are (RMSE of the survey: GNSS RTK is typically "
+                      "1-2 cm horizontally and 2-3 cm vertically). ASPRS Edition 2 adds it to the data's RMSE "
+                      "so the reported accuracy covers both. 0 leaves it out.")
+        f1.addRow(info_label("Horizontal", survey_tip), self.sh)
+        f1.addRow(info_label("Vertical", survey_tip), self.sv)
         f1.addRow(QLabel("<small>ASPRS Edition 2 adds this in quadrature: RMSE = √(RMSE<sub>data</sub>² + "
                          "RMSE<sub>survey</sub>²).</small>"))
         g2 = QGroupBox("Target accuracy class (RMSE)")
         f2 = QFormLayout(g2)
         self.th, self.tv = spin(settings.target_h), spin(settings.target_v)
-        f2.addRow("Horizontal (RMSEH)", self.th)
-        f2.addRow("Vertical (RMSEV)", self.tv)
+        f2.addRow(info_label("Horizontal (RMSEH)", "The horizontal accuracy class the data should meet. RMSEH "
+                             "combines the x and y errors: √(RMSEx² + RMSEy²). 0: no pass/fail."), self.th)
+        f2.addRow(info_label("Vertical (RMSEV)", "The vertical accuracy class the data should meet (RMSE of the "
+                             "elevation differences at the checkpoints). 0: no pass/fail."), self.tv)
         f2.addRow(QLabel("<small>Used for pass/fail, the mean-error check (under 25% of the target) and blunders "
                          "(over 3× the target).</small>"))
         self.legacy = QCheckBox("Also report NSSDA 95% confidence values (legacy specifications)")
         self.legacy.setChecked(settings.legacy_95)
         lay.addWidget(g1)
         lay.addWidget(g2)
-        lay.addWidget(self.legacy)
+        lay.addWidget(with_info(self.legacy, "Older specifications (NSSDA, ASPRS 2014 and earlier) quote accuracy at "
+                                "95% confidence: 1.96 × RMSEz vertically (NVA in open terrain) and 1.7308 × "
+                                "RMSEH horizontally. Ticked, these are reported alongside the RMSE values."))
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -530,6 +573,9 @@ class AccuracyDialog(QDialog):
         self.snap.setChecked(True)
         self.snap.setToolTip("Move a click to the centre of the target near it (intensity or orthophoto backdrop)")
         top.addWidget(self.snap)
+        top.addWidget(InfoIcon("A click moves to the centre of the nearest target (a bright or contrasting "
+                               "square or circle about the Target size wide) in the intensity or orthophoto "
+                               "backdrop. Untick it to place marks exactly where you click."))
         b_find = QPushButton("Find all")
         b_find.setToolTip("Look for every unmarked target near its surveyed position in the intensity or "
                           "orthophoto backdrop")
@@ -617,7 +663,8 @@ class AccuracyDialog(QDialog):
         d = self.main.accuracy_data()
         self.points = [CheckPoint.from_dict(p) for p in d.get("points", [])]
         self.settings = AccuracySettings.from_dict(d.get("settings"))
-        self.ortho_path = d.get("ortho", "") if d.get("ortho") and os.path.exists(d.get("ortho")) else ""
+        own = d.get("ortho") or getattr(self.main.sites[self.main.active], "ortho_path", None) or ""
+        self.ortho_path = own if own and os.path.exists(own) else ""  # its own, else the site's orthophoto
         self._ortho_cache = {}
         self._building = True
         if self.surface is not None:
@@ -639,7 +686,8 @@ class AccuracyDialog(QDialog):
     def store(self):
         self.main.set_accuracy_data({"points": [p.to_dict() for p in self.points],
                                      "settings": self.settings.__dict__.copy(),
-                                     **({"ortho": self.ortho_path} if self.ortho_path else {})})
+                                     **({"ortho": self.ortho_path} if self.ortho_path and self.ortho_path !=
+                                        getattr(self.main.sites[self.main.active], "ortho_path", None) else {})})
         self.changed.emit()
 
     def _settings_from_controls(self):

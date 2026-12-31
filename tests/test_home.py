@@ -53,7 +53,8 @@ def test_home_tab(tmp_path, monkeypatch):
         w.tabs.setCurrentIndex(TAB_HOME)
         assert "Current project: <b>yard</b>" in h.current.text()
         h.current.linkActivated.emit("#map")
-        assert w.tabs.currentIndex() == TAB_MAP
+        assert w.tabs.currentIndex() == TAB_3D  # back to the viewer, as it was left (3D)
+        w.tabs.setCurrentIndex(TAB_MAP)
         assert w._collect_view()["tab"] == 0
         w.tabs.setCurrentIndex(TAB_3D)
         assert w._collect_view()["tab"] == 1

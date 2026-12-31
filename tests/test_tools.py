@@ -198,7 +198,8 @@ def _window():
     return app, MainWindow()
 
 
-def test_gui_measure():
+def test_gui_measure(monkeypatch):
+    monkeypatch.setenv("VOLCALC_NO_3D", "1")  # the classic 2D map (where the 3D engine is not available)
     app, w = _window()
     s = plane()
     w._surface_loaded(s, "plane.tif", {})
@@ -229,7 +230,8 @@ def test_gui_measure():
     w.close()
 
 
-def test_gui_exclusions_and_contours(tmp_path):
+def test_gui_exclusions_and_contours(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLCALC_NO_3D", "1")  # the classic 2D map (where the 3D engine is not available)
     from volcalc.gui.prefs import settings as _prefs
 
     app, w = _window()
@@ -347,7 +349,8 @@ def _drag(m, a, b):
         assert m._on_drag(_FakeDrag(m.vb, a, p, phase))
 
 
-def test_gui_edit_exclusion_outline(tmp_path):
+def test_gui_edit_exclusion_outline(tmp_path, monkeypatch):
+    monkeypatch.setenv("VOLCALC_NO_3D", "1")  # the classic 2D map (where the 3D engine is not available)
     import rasterio
 
     from volcalc import load_surface

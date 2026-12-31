@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QFileDialog, 
                                QToolBar, QVBoxLayout, QWidget)
 
 from ..symbology import (MAP_MODES, PALETTES, USES_PALETTE, USES_SHADE, available_map_modes, map_rgb,
-                         map_style_with_defaults, palette_strip)
+                         map_style_with_defaults, ortho_map_image, palette_strip)
 from ..units import VOLUME_UNITS
 
 pg.setConfigOptions(imageAxisOrder="row-major")
@@ -27,6 +27,7 @@ pg.setConfigOptions(imageAxisOrder="row-major")
 PICK_PX = 9
 LOD_DELAY_MS = 90  # re-cut the surface image and contours this long after the view stops changing
 MAX_DISPLAY_CELLS = 8_000_000
+MAX_ORTHO_PIXELS = 16_000_000  # orthophoto shown on the map (the image pyramid adds a third)
 # the frame around the surface and the axes: light (default) or dark (View ▸ Dark Map Background)
 THEMES = {"light": {"bg": "#e6e9ed", "axis_text": "#4a525c", "axis_line": "#aab1b9", "message": "#5a6470"},
           "dark": {"bg": "#20242a", "axis_text": "#8a929c", "axis_line": "#3a4049", "message": "#9aa3ad"}}
@@ -251,12 +252,15 @@ class MapView(QWidget):
     measureEnded = Signal()  # the measure tool was left (Esc)
     measurementChanged = Signal()  # a measurement was added to or removed from the map (layers panel)
     sectionFinished = Signal(object)  # (N, 2) ndarray: a new cross-section line
+    overlaysChanged = Signal()  # the map redrew its overlays (volumes, exclusions, sections, measurement, ...)
+    selectionFinished = Signal(object)  # (N, 2) ndarray: an outline to select points by (a box: 4 corners)
 
     # what a click sequence draws: a volume perimeter, an exclusion area, or a measurement
     DRAW_KINDS = {"volume": ("#ffd400", True, 3), "exclusion": ("#c77dff", True, 3),
                   "measure_line": ("#4fd1ff", False, 2), "measure_area": ("#4fd1ff", True, 3),
                   "measure_point": ("#4fd1ff", False, 1),
-                  "section": ("#ff9f43", False, 2)}  # colour, closed?, minimum points
+                  "section": ("#ff9f43", False, 2),
+                  "select": ("#ff4fa3", True, 3), "select_box": ("#ff4fa3", True, 2)}  # colour, closed?, min points
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -316,6 +320,9 @@ class MapView(QWidget):
         self.show_measurement = True
         self.sections = []  # Section list (cross-section lines)
         self.show_sections = True
+        self.show_removed = True  # where the surface cleanup removed objects or noise
+        self.extra_images = []  # [(key, rgba uint8 top row first, transform, z)]: surface models, changes
+        self._removed_img = None  # (key, rgba) cached overlay
         self.current_section = -1  # highlighted in the map
         self._section_marker = None  # where the profile's cursor is
         self.contours = None  # (lines, interval, ContourSettings) shown when show_contours
@@ -450,7 +457,8 @@ class MapView(QWidget):
             tip = {"intensity": "No intensity for this surface (a DEM, a point cloud without intensity, or a cache "
                                 "saved before 0.5: delete the .vccache to rebuild)",
                    "rgb": "No RGB colours in this point cloud (or a cache saved before 0.7: delete the .vccache "
-                          "to rebuild)"}.get(k, "")
+                          "to rebuild)",
+                   "ortho": "No orthophoto for this site: Site ▸ Add Orthophoto…"}.get(k, "")
             m.item(i).setToolTip("" if ok else tip)
         self.cmb_sym.setCurrentIndex(max(self.cmb_sym.findData(mode), 0))
         self._act_pal.setVisible(mode in USES_PALETTE)
@@ -571,22 +579,43 @@ class MapView(QWidget):
     # ------------------------------------------------------------------ surface image
     def _render_surface(self):
         """Build the image pyramid for the current symbology and show it (the view extent is not changed)."""
-        rgb, valid, tr, self._legend = map_rgb(self.surface, self.map_style, MAX_DISPLAY_CELLS)
-        rgba = np.empty(rgb.shape[:2] + (4,), np.uint8)
-        rgba[..., :3] = (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
-        rgba[..., 3] = np.where(valid, 255, 0)
+        if self.effective_mode() == "ortho":  # the image itself, at up to its own resolution
+            rgba, tr = ortho_map_image(self.surface, MAX_ORTHO_PIXELS)
+            self._legend = None
+        else:
+            rgb, valid, tr, self._legend = map_rgb(self.surface, self.map_style, MAX_DISPLAY_CELLS)
+            rgba = np.empty(rgb.shape[:2] + (4,), np.uint8)
+            rgba[..., :3] = (np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+            rgba[..., 3] = np.where(valid, 255, 0)
         self._pyramid = _build_pyramid(rgba)
         self._img_tr = tr
         self._img_key = None
         if self._img is None:
             self._img = self._add(pg.ImageItem(), 0)
         self._update_lod()
-        rows, cols = rgb.shape[:2]
+        tr = self.surface.transform  # the view fits the surface (an orthophoto may cover less of it)
+        rows, cols = self.surface.z.shape
         return (tr.c, tr.c + cols * tr.a, tr.f + rows * tr.e, tr.f)
 
     def _make_helpers(self):
         self.draft_curve = self._add(pg.PlotCurveItem(pen=pg.mkPen("#ffd400", width=1.6), antialias=True), 20)
         self.draft_marks = self._add(pg.ScatterPlotItem(size=7, brush=pg.mkBrush("#ffd400"), pen=None), 20)
+        self.selection_curve = self._add(pg.PlotCurveItem(pen=pg.mkPen("#ff4fa3", width=2, style=Qt.DashLine),
+                                                          antialias=True), 19)
+        self.selection_curve.setData(*self._selection_xy())
+
+    def _selection_xy(self):
+        a = getattr(self, "selection", None)
+        if a is None or len(a) < 2:
+            return [], []
+        a = np.vstack([a, a[:1]])
+        return a[:, 0], a[:, 1]
+
+    def set_selection(self, polygon):
+        """The outline points are being selected by (dashed pink; None to hide it)."""
+        self.selection = None if polygon is None else np.asarray(polygon, float)[:, :2]
+        self.selection_curve.setData(*self._selection_xy())
+        self.overlaysChanged.emit()
 
     def set_surface(self, surface, colour=None, keep_view: bool = False):
         """Show a surface. colour (True/False) switches between the grey and colour hillshade when the map is
@@ -705,6 +734,10 @@ class MapView(QWidget):
                                                   pen=pg.mkPen(d.vertex_color, width=1.3)), 11)
                 self._overlay_artists.append(mh)
                 self._item_artists[i] = (ln, mk, mh)
+        for _key, rgba, tr, z in self.extra_images:  # surface models and changes, under the volumes
+            self._overlay_artists.append(self._image(rgba, tr, z))
+        if self.show_removed and self.surface is not None and getattr(self.surface, "removed_mask", None) is not None:
+            self._overlay_artists.append(self._removed_overlay())
         if self.show_exclusions and self.exclusions:
             self._overlay_artists += self._exclusion_artists()
         if self.measurement is not None and self.show_measurement and not (
@@ -722,6 +755,122 @@ class MapView(QWidget):
             for c in cps:
                 self._overlay_artists.append(self._text(c["name"], c["x"], c["y"], pt=7, anchor=(-0.12, 1.15),
                                                         fill=pg.mkBrush(0, 0, 0, 170), z=13))
+        self.overlaysChanged.emit()
+
+    def edit_handles(self):
+        """The outline whose vertices can be dragged (the selected volume, or the exclusion area being edited):
+        {"xy": (N, 2) vertices, "colour"}, or None. Used by the viewer, which edits through this map's rules."""
+        xy = self._sel_xy()
+        if xy is None or self.drawing:
+            return None
+        kind, i = self._target()
+        colour = "#c77dff" if kind == "excl" else self.items[i].display.vertex_color
+        return {"xy": xy, "colour": colour, "kind": kind}
+
+    def volume_at(self, x: float, y: float) -> int:
+        """Index of the visible volume under map x, y (the smallest if they overlap), or -1."""
+        from shapely.geometry import Point
+
+        if not self.show_volumes:
+            return -1
+        pt = Point(x, y)
+        hits = [(it.polygon.area, i) for i, it in enumerate(self.items) if it.visible and it.polygon.contains(pt)]
+        return min(hits)[1] if hits else -1
+
+    def exclusion_at(self, x: float, y: float):
+        return self._exclusion_at(x, y) if self.show_exclusions and self.exclusions else None
+
+    def image_layers(self) -> list:
+        """The images the map lays on the terrain, bottom first, for the viewer: dicts of key, rgba (row 0 at the
+        top), transform. The surface's symbology image, what the cleanup removed, surface models and changes."""
+        out = []
+        if self.surface is None:
+            return out
+        if self.show_surface and self._pyramid:
+            out.append({"key": "surface", "rgba": self._pyramid[0][0], "transform": self._img_tr})
+        rm = getattr(self.surface, "removed_mask", None)
+        cached = getattr(self, "_removed_layer", None)
+        if self.show_removed and rm is not None and cached is not None and cached[0] is rm:
+            out.append(cached[1])
+        elif self.show_removed and rm is not None and rm.any():
+            step = max(1, int(np.ceil(np.sqrt(rm.size / 4_000_000))))
+            m = rm
+            if step > 1:  # keep small removals visible: any removed cell marks the block
+                rows, cols = rm.shape
+                mp = np.pad(rm, ((0, (-rows) % step), (0, (-cols) % step)))
+                m = mp.reshape(mp.shape[0] // step, step, mp.shape[1] // step, step).any(axis=(1, 3))
+            rgba = np.zeros(m.shape + (4,), np.uint8)
+            rgba[m] = (255, 120, 20, 150)
+            from rasterio.transform import Affine
+
+            t = self.surface.transform
+            layer = {"key": "removed", "rgba": rgba, "transform": Affine(t.a * step, t.b, t.c, t.d, t.e * step, t.f)}
+            self._removed_layer = (rm, layer)  # the same image object each time: the viewer re-drapes nothing
+            out.append(layer)
+        for key, rgba, tr, _z in self.extra_images:
+            out.append({"key": key, "rgba": rgba, "transform": tr})
+        return out
+
+    def label_points(self) -> list:
+        """Text the map writes over the surface, for the viewer: (key, x, y, text)."""
+        out = []
+        if self.show_volumes:
+            for it in self.items:
+                if not it.visible:
+                    continue
+                r = it.result
+                c = it.polygon.representative_point()
+                if r is None:
+                    label = it.name
+                elif self.label_unit in VOLUME_UNITS:
+                    label = f"{it.name}\n{r.net_conv[self.label_unit]:,.0f} {VOLUME_UNITS[self.label_unit][0]}"
+                else:
+                    label = f"{it.name}\n{r.net:,.0f} {r.units['volume_label']}"
+                out.append(("volumes", c.x, c.y, label))
+        if self.show_sections:
+            for sec in self.sections:
+                xy = sec.xy
+                if len(xy) >= 2:
+                    a, b = sec.end_labels()
+                    out += [("sections", xy[0][0], xy[0][1], a), ("sections", xy[-1][0], xy[-1][1], b)]
+        if self.show_exclusions:
+            for a in self.exclusions:
+                c = a.polygon.representative_point()
+                out.append(("exclusions", c.x, c.y, a.name + ("" if a.enabled else " (off)")))
+        return out
+
+    def overlay_lines(self) -> list:
+        """What the map draws over the surface as lines, for the 3D view (see View3DPanel.set_overlays)."""
+        out = []
+        if self.show_volumes:  # the selected volumes' outlines, drawn heavier
+            for i, it in enumerate(self.items):
+                if it.visible and (i == self.selected or i in self.highlighted):
+                    out.append({"key": "selected", "colour": "#ffffff", "closed": True, "width": 4.0,
+                                "xy": np.asarray(it.polygon.exterior.coords)[:, :2]})
+        if self.show_exclusions:
+            for k, a in enumerate(self.exclusions):
+                out.append({"key": "exclusion", "colour": "#c77dff" if a.enabled else "#9a9a9a", "closed": True,
+                            "xy": np.asarray(a.polygon.exterior.coords)[:, :2],
+                            "width": 4.0 if k == self.edit_excl else 2.5})
+        if self.show_sections:
+            for s in self.sections:
+                if len(s.coords) >= 2:
+                    out.append({"key": "section", "colour": "#ff9f43", "xy": np.asarray(s.coords, float)[:, :2],
+                                "width": 3})
+        if self.measurement is not None and self.show_measurement:
+            kind, pts = self.measurement
+            out.append({"key": "measurement", "colour": "#4fd1ff", "xy": np.asarray(pts, float)[:, :2], "width": 3,
+                        "closed": kind == "measure_area", "points": kind == "measure_point"})
+        if getattr(self, "selection", None) is not None:
+            out.append({"key": "selection", "colour": "#ff4fa3", "xy": self.selection, "closed": True, "width": 3})
+        if self.show_contours and self.contours:
+            lines, _iv, st = self.contours
+            for idx in (False, True):
+                xyz = [np.c_[ln.xy, np.full(len(ln.xy), ln.level)] for ln in lines if bool(ln.index) == idx]
+                if xyz:
+                    out.append({"key": "contours", "xyz": xyz, "width": 2 if idx else 1,
+                                "colour": getattr(st, "index_colour" if idx else "minor_colour", "#c8a165")})
+        return out
 
     def _cutfill_image(self, r, d):
         key = (id(r.dz), d.terrain_color, d.base_color, d.show_terrain, d.show_base)
@@ -750,6 +899,39 @@ class MapView(QWidget):
         img = pg.ImageItem(rgba)
         img.setRect(QRectF(tr.c, tr.f + rows * tr.e, cols * tr.a, -rows * tr.e))
         return self._add(img, 5)
+
+    def set_extra_images(self, images: list):
+        """Images drawn over the surface (surface models, change layers): [(key, rgba, transform, z)]."""
+        self.extra_images = list(images)
+        self.refresh()
+
+    def _image(self, rgba, tr, z):
+        rows, cols = rgba.shape[:2]
+        img = pg.ImageItem(np.ascontiguousarray(rgba[::-1]))
+        img.setRect(QRectF(tr.c, tr.f + rows * tr.e, cols * tr.a, -rows * tr.e))
+        return self._add(img, z)
+
+    def _removed_overlay(self):
+        """Orange cells where the surface cleanup removed objects or noise (the surface there is interpolated)."""
+        rm = self.surface.removed_mask
+        key = id(rm)
+        if self._removed_img is None or self._removed_img[0] != key:
+            step = max(1, int(np.ceil(np.sqrt(rm.size / 4_000_000))))
+            m = rm
+            if step > 1:  # keep small removals visible: any removed cell marks the block
+                rows, cols = rm.shape
+                pr, pc = (-rows) % step, (-cols) % step
+                mp = np.pad(rm, ((0, pr), (0, pc)))
+                m = mp.reshape(mp.shape[0] // step, step, mp.shape[1] // step, step).any(axis=(1, 3))
+            rgba = np.zeros(m.shape + (4,), np.uint8)
+            rgba[m] = (255, 120, 20, 150)
+            self._removed_img = (key, np.ascontiguousarray(rgba[::-1]), step)
+        _k, rgba, step = self._removed_img
+        tr = self.surface.transform
+        rows, cols = rgba.shape[:2]
+        img = pg.ImageItem(rgba)
+        img.setRect(QRectF(tr.c, tr.f + rows * step * tr.e, cols * step * tr.a, -rows * step * tr.e))
+        return self._add(img, 4)
 
     # ------------------------------------------------------------------ exclusion areas
     def set_exclusions(self, areas):
@@ -835,6 +1017,7 @@ class MapView(QWidget):
         self.contours = data
         self.show_contours = bool(show)
         self._draw_contour_artists()
+        self.overlaysChanged.emit()
 
     def _clear_contour_artists(self):
         for a in self._contour_artists + self._contour_label_artists:
@@ -936,6 +1119,11 @@ class MapView(QWidget):
         if had or value is not None:
             self.measurementChanged.emit()
 
+    def put_measurement(self, kind: str, pts):
+        """A measurement made elsewhere (the 3D view): shown on the map and in the Layers panel."""
+        self._set_measurement((kind, np.asarray(pts, float)) if pts is not None and len(pts) else None)
+        self.refresh()
+
     def start_measuring(self, kind: str):
         """Measure tool: click points; double-click / right-click / Enter finishes a distance or area and the tool
         stays on for the next one. Esc leaves it."""
@@ -961,8 +1149,8 @@ class MapView(QWidget):
 
     def set_layer_visible(self, key: str, on: bool):
         """Layers panel: show or hide the surface image, all volumes, the measurement or the sections."""
-        setattr(self, {"surface": "show_surface", "volumes": "show_volumes",
-                       "measurement": "show_measurement", "sections": "show_sections"}[key], bool(on))
+        setattr(self, {"surface": "show_surface", "volumes": "show_volumes", "measurement": "show_measurement",
+                       "sections": "show_sections", "removed": "show_removed"}[key], bool(on))
         if key == "surface":
             self._img_key = None
             self._update_lod()
@@ -1059,7 +1247,14 @@ class MapView(QWidget):
         if len(self.draft) < self.DRAW_KINDS[kind][2]:
             return
         pts = np.array(self.draft)
-        if len(pts) > 1:  # a double-click adds its point twice
+        if kind == "select_box":
+            (x0, y0), (x1, y1) = pts[0], pts[-1]
+            if abs(x1 - x0) < 1e-9 or abs(y1 - y0) < 1e-9:  # a double-click: wait for the second corner
+                self.draft = self.draft[:1]
+                return
+            pts = np.array([[min(x0, x1), min(y0, y1)], [max(x0, x1), min(y0, y1)],
+                            [max(x0, x1), max(y0, y1)], [min(x0, x1), max(y0, y1)]])
+        elif len(pts) > 1:  # a double-click adds its point twice
             keep = np.r_[True, np.hypot(*np.diff(pts, axis=0).T) > 1e-9]
             pts = pts[keep]
             if len(pts) < self.DRAW_KINDS[kind][2]:
@@ -1080,6 +1275,8 @@ class MapView(QWidget):
             self.exclusionFinished.emit(pts)
         elif kind == "section":
             self.sectionFinished.emit(pts)
+        elif kind.startswith("select"):
+            self.selectionFinished.emit(pts)
         else:
             self.polygonFinished.emit(pts)
 
@@ -1087,6 +1284,15 @@ class MapView(QWidget):
         """The polygon or path being drawn, with a rubber band to the cursor."""
         closed = self.DRAW_KINDS.get(self.draw_kind, ("", True))[1]
         live = cursor is not None and self.draft and self.draw_kind != "measure_point"
+        if self.draw_kind == "select_box":  # a rubber-band box from the first corner to the cursor
+            if self.draft and cursor is not None:
+                (x0, y0), (x1, y1) = self.draft[0], cursor
+                self.draft_curve.setData([x0, x1, x1, x0, x0], [y0, y0, y1, y1, y0])
+            else:
+                self.draft_curve.setData([], [])
+            d = np.array(self.draft) if self.draft else np.zeros((0, 2))
+            self.draft_marks.setData(d[:, 0], d[:, 1])
+            return
         pts = list(self.draft) + ([cursor] if live else [])
         if closed and len(self.draft) >= 2 and cursor is not None:
             pts.append(self.draft[0])
@@ -1108,6 +1314,8 @@ class MapView(QWidget):
         return ("excl", self.edit_excl) if self.edit_excl >= 0 else ("vol", self.selected)
 
     def _sel_xy(self):
+        if getattr(self, "locked", False):  # a job that changes the project is running: no vertex edits
+            return None
         kind, i = self._target()
         if kind == "excl":
             return (np.asarray(self.exclusions[i].polygon.exterior.coords)[:-1, :2]
@@ -1238,6 +1446,9 @@ class MapView(QWidget):
                     self.refresh()
                 self.draft.append((x, y))
                 self._show_draft((x, y))
+                if self.draw_kind == "select_box" and len(self.draft) >= 2:  # second corner: done
+                    self._finish()
+                    return
                 if self.draw_kind == "measure_point":
                     self._set_measurement(("measure_point", np.array(self.draft)))
                     self.measureChanged.emit("measure_point", np.array(self.draft), False)
@@ -1349,6 +1560,12 @@ class MapView(QWidget):
             return f"   Intensity {v:,.0f}" if np.isfinite(v) else "   Intensity —"
         px = s.rgb[r, c]
         return f"   RGB {px[0]}, {px[1]}, {px[2]}" if px[3] else "   RGB —"
+
+    def cursor_text(self, x: float, y: float) -> str:
+        """The status bar readout for map x, y (also for the viewer)."""
+        if self.surface is None:
+            return ""
+        return f"X {x:,.2f}   Y {y:,.2f}   Z {self._cursor_z(x, y):,.2f}" + self._cursor_extra(x, y)
 
     def _on_motion(self, scene_pos):
         if not self.vb.sceneBoundingRect().contains(scene_pos):

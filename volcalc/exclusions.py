@@ -70,12 +70,13 @@ def apply_exclusions(surface, areas, progress=None):
     z, _ = fill_voids(z, where=mask, progress=progress)
     filled = mask if raw.filled_mask is None else (raw.filled_mask | mask)
     disp = dict(display_xyz=raw.display_xyz, display_rgb=raw.display_rgb, display_intensity=raw.display_intensity,
-                display_class=raw.display_class)
-    if raw.display_xyz is not None and len(raw.display_xyz):
+                display_class=raw.display_class, display_index=getattr(raw, "display_index", None))
+    disp.update(raw.__dict__.get("_display_as_read") or {})  # the points as read: point edits are applied after
+    if disp["display_xyz"] is not None and len(disp["display_xyz"]):
         import shapely
 
         geom = active_union(areas)
-        keep = ~shapely.contains_xy(geom, raw.display_xyz[:, 0], raw.display_xyz[:, 1])
+        keep = ~shapely.contains_xy(geom, disp["display_xyz"][:, 0], disp["display_xyz"][:, 1])
         for k, v in disp.items():
             if v is not None and len(v) == len(keep):
                 disp[k] = v[keep]

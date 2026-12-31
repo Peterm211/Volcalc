@@ -155,7 +155,8 @@ def write_results_csv(path: str, results: list[dict]):
             "uncertainty_systematic", "volume_unit", "area_unit", "warnings",
             "cut_ft3", "fill_ft3", "net_ft3", "cut_usft3", "fill_usft3", "net_usft3", "excluded_area",
             "material", "density_t_m3", "tonnage_t", "tonnage_us_tons", "uncertainty_1sigma", "uncertainty_95",
-            "uncertainty_pct", "uncertainty_sigma_z", "uncertainty_source"]
+            "uncertainty_pct", "uncertainty_sigma_z", "uncertainty_source", "method", "tin_points",
+            "grid_net"]
     with_site = any("site" in r for r in results)  # multi-site export: site name in the first column
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -169,4 +170,6 @@ def write_results_csv(path: str, results: list[dict]):
                         r["units"]["area_label"], "; ".join(r["warnings"]),
                         r["cut_conv"]["ft3"], r["fill_conv"]["ft3"], r["net_conv"]["ft3"],
                         r["cut_conv"]["usft3"], r["fill_conv"]["usft3"], r["net_conv"]["usft3"],
-                        r.get("excluded_area", 0.0), *_mass_cols(r)])
+                        r.get("excluded_area", 0.0), *_mass_cols(r), r.get("method", "grid"),
+                        (r.get("tin") or {}).get("points_used", ""),
+                        (r.get("grid_check") or {}).get("net", "") if r.get("method") == "tin" else ""])
